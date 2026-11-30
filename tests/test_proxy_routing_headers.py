@@ -207,7 +207,9 @@ def test_classifier_budget_is_applied_at_chat_endpoint(client, monkeypatch):
         finished.append(True)
         return PromptProfile(domains=(DomainNeed("general_knowledge", "surface"),))
 
-    monkeypatch.setattr("smart_ai_router.llm_classifier.classify_profile_llm", slow_profile)
+    monkeypatch.setattr(
+        "smart_ai_router.llm_classifier.classify_profile_llm", slow_profile
+    )
     monkeypatch.setenv("SMART_ROUTER_CLASSIFIER_BUDGET_MS", "0")
     baseline = _chat(client, "Write a Python function to reverse a linked list.")
     assert baseline.status_code == 200

@@ -366,7 +366,9 @@ async def classify_profile_llm(
     return _parse_profile(content)
 
 
-async def _profile_before(deadline: float | None, prompt: str, **kwargs) -> PromptProfile | None:
+async def _profile_before(
+    deadline: float | None, prompt: str, **kwargs
+) -> PromptProfile | None:
     if deadline is None:
         return await classify_profile_llm(prompt, **kwargs)
     remaining = deadline - asyncio.get_running_loop().time()
@@ -449,7 +451,9 @@ async def classify_profile_two_speed(
     turn a routable request into a failed one.
     """
     deadline = (
-        asyncio.get_running_loop().time() + budget_seconds if budget_seconds > 0 else None
+        asyncio.get_running_loop().time() + budget_seconds
+        if budget_seconds > 0
+        else None
     )
     triaged = await classify_profile_chain(prompt, targets, deadline=deadline)
     if triaged is None:
