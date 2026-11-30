@@ -38,6 +38,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from smart_ai_router import capture as _capture
 from smart_ai_router import helper_models as _helpers
 from smart_ai_router import overhead as _overhead
+from smart_ai_router import ops_shadow
 from smart_ai_router import public_access as _public
 from smart_ai_router import self_signup as _signup
 from smart_ai_router import settings as _settings
@@ -1398,6 +1399,18 @@ async def chat_completions(request: Request):
     is_orchestrator = any(m in requested_model for m in _ORCHESTRATOR_MARKERS)
     pool_pin = "" if is_orchestrator else _pool_pin(requested_model)
 
+    shadow = False
+    if _settings.get_bool("operations_routing_shadow"):
+        try:
+            shadow = ops_shadow.matches(
+                body,
+                authenticated=bool(getattr(request.state, "user", ""))
+                and not getattr(request.state, "is_anon", False),
+                memory_off=not use_memory,
+            )
+        except (ValueError, TypeError, RecursionError):
+            pass
+
     # Agent mode: the client asks the assistant to use the filesystem tools
     # (read/write/bash over its per-user workspace). Signaled by a non-standard
     # `agent` flag in the body; stripped before forwarding so providers never
@@ -1431,6 +1444,7 @@ async def chat_completions(request: Request):
     # What routes is the conversation's demand, not this turn's word count — see
     # _classify_text. GBrain keeps reading `prompt_text`, since retrieval and
     # save-back are about the question the user actually asked.
+    classification_started = time.monotonic() if shadow else None
     classify_text = _classify_text(messages)
     if not prompt_text:
         profile = PromptProfile(domains=(DomainNeed("general_knowledge", "surface"),))
@@ -1461,6 +1475,12 @@ async def chat_completions(request: Request):
         else:
             profile = classify_profile(classify_text)
             classifier_used = "keyword"
+
+    classification_ms = (
+        round((time.monotonic() - classification_started) * 1000)
+        if classification_started is not None
+        else 0
+    )
 
     # Legacy labels for the usage log, the X- headers, and the dashboard. Always
     # derived from the profile that actually routed, so the two can't disagree.
@@ -1734,6 +1754,42 @@ async def chat_completions(request: Request):
         stream=stream,
         agent=agent_mode,
     )
+
+    if shadow:
+        # Shadow never replaces decision, and dispatch/fallback use the usual profile.
+        try:
+            kw = {**route_kw, "exclude": cooling | circuit_exclusions()}
+            baseline = cr.select(ops_shadow.PROFILE, **kw)
+            weighted = None
+            evidence = ops_shadow.ranked_evidence(
+                _settings.get_str("operations_shadow_evidence")
+            )
+            models = {spec.value: spec for spec in cr.all_models()} if evidence else {}
+            for model, score in evidence:
+                if model not in models:
+                    continue
+                try:
+                    pick = cr.select_from([models[model]], ops_shadow.PROFILE, **kw)
+                except RuntimeError:
+                    continue
+                if pick.qualified:
+                    weighted = (model, round(score, 4))
+                    break
+            trace_event(
+                request,
+                "operations_routing_shadow",
+                actual_model=routed_model,
+                classification_ms=classification_ms,
+                profile_model=baseline.model if baseline.qualified else None,
+                weighted_model=weighted[0] if weighted else None,
+                score=weighted[1] if weighted else None,
+            )
+        except Exception as exc:  # advisory only: never break the real request
+            trace_event(
+                request,
+                "operations_routing_shadow_unavailable",
+                error_kind=type(exc).__name__,
+            )
 
     # Worker path escalated to Claude — no cheaper model cleared the quality bar.
     # Claude is the most expensive tier, so surface a note to the user.

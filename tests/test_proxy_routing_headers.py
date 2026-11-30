@@ -6,12 +6,14 @@ caller, so these tests pin the wire contract — the profile, the reason, the
 qualified flag, and the caveat prepended to an under-qualified answer.
 """
 
+import json
 import warnings
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from smart_ai_router import ops_shadow
 from smart_ai_router.api.app import create_app
 from smart_ai_router.facade import CapabilityRouter
 from smart_ai_router.models import ModelSpec
@@ -345,3 +347,177 @@ def test_request_trace_replaces_invalid_client_ids(client, capsys):
     assert response.status_code == 400
     UUID(response.headers["x-request-id"])
     assert "not-for-logs" not in capsys.readouterr().err
+
+
+def request_body(monkeypatch):
+    system = "A fixed system template"
+    fmt = {"type": "json_schema", "json_schema": {"strict": True}}
+    monkeypatch.setattr(ops_shadow, "_SYSTEM", ops_shadow._digest(system))
+    monkeypatch.setattr(
+        ops_shadow,
+        "_SCHEMAS",
+        {ops_shadow._digest(json.dumps(fmt, sort_keys=True, separators=(",", ":")))},
+    )
+    return {
+        "model": "smart-auto",
+        "agent": False,
+        "stream": False,
+        "messages": [
+            {"role": "system", "content": system},
+            {
+                "role": "user",
+                "content": json.dumps(
+                    {
+                        "situation": "call_failed",
+                        "observations": [],
+                        "shell_enabled": False,
+                    }
+                ),
+            },
+        ],
+        "response_format": fmt,
+    }
+
+
+def metrics(*, correct, latency, samples=30):
+    return {
+        "samples": samples,
+        "correct": correct,
+        "on_time": 0.97,
+        "p95_seconds": latency,
+        "usd_per_correct_on_time": 0.001,
+    }
+
+
+def test_match_is_opt_in_to_the_existing_contract(monkeypatch):
+    body = request_body(monkeypatch)
+    assert ops_shadow.matches(body, authenticated=True, memory_off=True)
+    assert not ops_shadow.matches(body, authenticated=False, memory_off=True)
+    assert not ops_shadow.matches(body, authenticated=True, memory_off=False)
+    for other in (
+        {**body, "model": "smart-anthropic"},
+        {**body, "stream": True},
+        {**body, "response_format": {"type": "json_object"}},
+        {
+            **body,
+            "messages": [
+                {"role": "system", "content": "different"},
+                body["messages"][1],
+            ],
+        },
+        {
+            **body,
+            "messages": [
+                body["messages"][0],
+                {"role": "user", "content": "bad JSON"},
+            ],
+        },
+    ):
+        assert not ops_shadow.matches(other, authenticated=True, memory_off=True)
+
+
+def test_weights_can_trade_speed_against_correctness_without_overriding_floors():
+    rows = {
+        "fast": metrics(correct=0.86, latency=4),
+        "accurate": metrics(correct=0.98, latency=6),
+        "wrong": metrics(correct=0.50, latency=1),
+        "late": metrics(correct=1, latency=31),
+        "insufficient": metrics(correct=1, latency=1, samples=3),
+    }
+    assert [m for m, _ in ops_shadow.ranked_evidence(json.dumps({"models": rows}))] == [
+        "accurate",
+        "fast",
+    ]
+    weights = {"correct": 1, "on_time": 0, "latency": 10, "cost": 0}
+    assert [
+        m
+        for m, _ in ops_shadow.ranked_evidence(
+            json.dumps(
+                {
+                    "models": rows,
+                    "weights": weights,
+                }
+            )
+        )
+    ] == ["fast", "accurate"]
+    assert not ops_shadow.ranked_evidence("{}")
+
+
+@pytest.mark.parametrize(
+    "policy",
+    [
+        "[]",
+        '{"weights": {}}',
+        '{"models": {"m": []}}',
+        '{"models": {"m": {"samples": 20, "correct": NaN}}}',
+    ],
+)
+def test_invalid_evidence_is_rejected(policy):
+    with pytest.raises(ValueError):
+        ops_shadow.ranked_evidence(policy)
+
+
+def test_operations_shadow_never_changes_live_pick_or_dispatches_again(
+    client, monkeypatch, capsys
+):
+    import json
+
+    from smart_ai_router.taxonomy import DomainNeed, PromptProfile
+
+    body = request_body(monkeypatch)
+    monkeypatch.setenv("SMART_ROUTER_API_KEYS", "test-admin-key")
+    monkeypatch.setenv("SMART_ROUTER_OPERATIONS_ROUTING_SHADOW", "true")
+    monkeypatch.setenv(
+        "SMART_ROUTER_OPERATIONS_SHADOW_EVIDENCE",
+        json.dumps(
+            {
+                "models": {
+                    "openrouter/predictable": metrics(correct=0.97, latency=6),
+                }
+            }
+        ),
+    )
+    for name, price in (("cheap-coder", 1), ("predictable", 4)):
+        client.store.upsert_model(
+            ModelSpec(
+                value=f"openrouter/{name}",
+                provider="openrouter",
+                cost=price,
+                ctx_k=200,
+                structured_outputs=True,
+                profile={"general_knowledge": 0.95, "software_engineering": 0.95},
+            )
+        )
+
+    calls = []
+
+    async def classify(*_args, **_kwargs):
+        calls.append(1)
+        return PromptProfile(
+            domains=(DomainNeed("general_knowledge", "surface"),)
+        ), "llm"
+
+    monkeypatch.setattr(
+        "smart_ai_router.api.proxy.classify_profile_two_speed", classify
+    )
+    r = client.post(
+        "/v1/chat/completions",
+        json=body,
+        headers={
+            "Authorization": "Bearer test-admin-key",
+            "X-Smart-Router-Memory": "off",
+        },
+    )
+    assert r.status_code == 200
+    assert r.headers["X-Routed-Model"] == "openrouter/cheap-coder"
+    assert calls == [1]
+    assert [b["model"] for b in client.sent] == ["cheap-coder"]
+    records = [
+        json.loads(line.removeprefix("[request_trace] "))
+        for line in capsys.readouterr().err.splitlines()
+        if line.startswith("[request_trace] ")
+    ]
+    (event,) = [row for row in records if row["event"] == "operations_routing_shadow"]
+    assert event["actual_model"] == event["profile_model"] == "openrouter/cheap-coder"
+    assert event["weighted_model"] == "openrouter/predictable"
+    assert event["classification_ms"] >= 0
