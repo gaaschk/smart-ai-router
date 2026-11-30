@@ -252,6 +252,43 @@ curl -X PUT http://localhost:8001/api/providers/openrouter \
 curl -X POST http://localhost:8001/api/sync -H 'Content-Type: application/json' -d '{}'
 ```
 
+### Operations routing shadow pilot
+
+Enable `operations_routing_shadow` in Settings (off by default). The router
+recognizes the lab's existing authenticated, nonstreaming `smart-auto` Operations
+request with memory off, the exact system template, and either known strict
+response schema. No client option or header is added. Unknown templates and
+ordinary JSON requests use the normal path. Even on a match the original
+classifier and provider still run exactly as before, with no second provider call.
+
+The `operations_routing_shadow` trace event reports classifier time, the actual
+first pick, the hypothetical fixed-profile pick, and, if evaluated models are
+configured, the weighted hypothetical pick. It does not log prompts. Configure
+`operations_shadow_evidence` with offline workload evaluations, for example
+(the values are illustrative, not measurements):
+
+```json
+{
+  "weights": {"correct": 6, "on_time": 2, "latency": 1, "cost": 1},
+  "models": {
+    "openrouter/vendor/model": {
+      "samples": 30,
+      "correct": 0.97,
+      "on_time": 0.97,
+      "p95_seconds": 6,
+      "usd_per_correct_on_time": 0.001
+    }
+  }
+}
+```
+
+Rates are fractions. The pilot ranks only candidates with at least 20 samples,
+85% correctness, 90% on-time delivery, and p95 within 30 seconds; these are
+initial evaluation floors, not claims about production. Normal key scope,
+capability, competence, health, and circuit constraints still apply. No
+evidence means no weighted recommendation. This pilot does not enforce an
+upstream deadline or activate classifier bypass.
+
 ## Models
 
 ```bash

@@ -306,6 +306,26 @@ SPECS: tuple[SettingSpec, ...] = (
         help="Used when the primary classifier model is unavailable.",
     ),
     SettingSpec(
+        key="operations_routing_shadow",
+        env="SMART_ROUTER_OPERATIONS_ROUTING_SHADOW",
+        type="bool",
+        default=False,
+        label="Compare Operations routing in shadow mode",
+        group="Classifier",
+        help="Trace the candidate for recognized Operations requests without "
+        "changing live routing or forwarding a second request.",
+    ),
+    SettingSpec(
+        key="operations_shadow_evidence",
+        env="SMART_ROUTER_OPERATIONS_SHADOW_EVIDENCE",
+        type="str",
+        default="{}",
+        label="Operations shadow evaluation evidence",
+        group="Classifier",
+        help="Optional JSON evidence and weights for weighted Operations comparison. "
+        "Use only measured, workload-specific data.",
+    ),
+    SettingSpec(
         key="classifier_budget_ms",
         env="SMART_ROUTER_CLASSIFIER_BUDGET_MS",
         type="int",
