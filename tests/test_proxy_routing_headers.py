@@ -187,3 +187,38 @@ def test_usage_log_classifier_matches_the_header(client):
     r = _chat(client, "")
     rows = client.store.recent_usage("", "1970-01-01T00:00:00+00:00")
     assert rows[0].classifier == r.headers["X-Classifier"] == "default"
+
+
+def test_classifier_budget_is_applied_at_chat_endpoint(client, monkeypatch):
+    import asyncio
+
+    from smart_ai_router.llm_classifier import ClassifierTarget
+    from smart_ai_router.taxonomy import DomainNeed, PromptProfile
+
+    monkeypatch.setattr(
+        "smart_ai_router.api.proxy._classifier_targets",
+        lambda _router: [ClassifierTarget("local", "http://local/v1", "", "llm")],
+    )
+
+    finished = []
+
+    async def slow_profile(*_args, **_kwargs):
+        await asyncio.sleep(0.15)
+        finished.append(True)
+        return PromptProfile(domains=(DomainNeed("general_knowledge", "surface"),))
+
+    monkeypatch.setattr(
+        "smart_ai_router.llm_classifier.classify_profile_llm", slow_profile
+    )
+    monkeypatch.setenv("SMART_ROUTER_CLASSIFIER_BUDGET_MS", "0")
+    baseline = _chat(client, "Write a Python function to reverse a linked list.")
+    assert baseline.status_code == 200
+    assert baseline.headers["X-Classifier"] == "llm"
+
+    monkeypatch.setenv("SMART_ROUTER_CLASSIFIER_BUDGET_MS", "25")
+    bounded = _chat(client, "Write a Python function to reverse a linked list.")
+    assert bounded.status_code == 200
+    assert bounded.headers["X-Classifier"] == "keyword"
+    assert bounded.headers["X-Routed-Model"] == baseline.headers["X-Routed-Model"]
+    assert len(client.sent) == 2
+    assert finished == [True]

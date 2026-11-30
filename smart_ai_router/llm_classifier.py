@@ -28,6 +28,7 @@ Classification must never be the reason a request fails.
 
 from __future__ import annotations
 
+import asyncio
 import datetime as _dt
 import json
 import time
@@ -365,9 +366,25 @@ async def classify_profile_llm(
     return _parse_profile(content)
 
 
+async def _profile_before(
+    deadline: float | None, prompt: str, **kwargs
+) -> PromptProfile | None:
+    if deadline is None:
+        return await classify_profile_llm(prompt, **kwargs)
+    remaining = deadline - asyncio.get_running_loop().time()
+    if remaining <= 0:
+        return None
+    try:
+        return await asyncio.wait_for(classify_profile_llm(prompt, **kwargs), remaining)
+    except asyncio.TimeoutError:
+        return None
+
+
 async def classify_profile_chain(
     prompt: str,
     targets: list[ClassifierTarget],
+    *,
+    deadline: float | None = None,
 ) -> tuple[PromptProfile, str] | None:
     """Try each target in order; return the first (profile, label) that works.
 
@@ -376,8 +393,8 @@ async def classify_profile_chain(
     preferred and remote calls only happen when it fails.
     """
     for t in targets:
-        profile = await classify_profile_llm(
-            prompt, base_url=t.base_url, model=t.model, api_key=t.api_key
+        profile = await _profile_before(
+            deadline, prompt, base_url=t.base_url, model=t.model, api_key=t.api_key
         )
         if profile is not None:
             return profile, t.label
@@ -413,6 +430,8 @@ async def classify_profile_two_speed(
     prompt: str,
     targets: list[ClassifierTarget],
     refine: Callable[[], ClassifierTarget | None] | None = None,
+    *,
+    budget_seconds: float = 0,
 ) -> tuple[PromptProfile, str] | None:
     """Profile a prompt, escalating to a stronger model only when it matters.
 
@@ -431,17 +450,25 @@ async def classify_profile_two_speed(
     triage profile is returned as-is. A classifier upgrade must never be able to
     turn a routable request into a failed one.
     """
-    triaged = await classify_profile_chain(prompt, targets)
+    deadline = (
+        asyncio.get_running_loop().time() + budget_seconds
+        if budget_seconds > 0
+        else None
+    )
+    triaged = await classify_profile_chain(prompt, targets, deadline=deadline)
     if triaged is None:
         return None
     profile, label = triaged
     if refine is None or not needs_refinement(profile):
         return profile, label
+    if deadline is not None and asyncio.get_running_loop().time() >= deadline:
+        return profile, label
     target = refine()
     if target is None or not target.model:
         return profile, label
 
-    refined = await classify_profile_llm(
+    refined = await _profile_before(
+        deadline,
         prompt,
         base_url=target.base_url,
         model=target.model,

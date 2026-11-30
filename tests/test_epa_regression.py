@@ -24,7 +24,7 @@ from tests.test_voice_speech_text import (
 )
 def test_epa_factual_precision_is_searched(client, monkeypatch, prompt):
     # Replay the actual LLM profiles' shared demand, without making a paid classifier call.
-    async def classify(*args):
+    async def classify(*args, **kwargs):
         return PromptProfile(
             domains=(DomainNeed("natural_science", "practitioner"),),
             demands=frozenset({"factual_precision"}),

@@ -306,6 +306,18 @@ SPECS: tuple[SettingSpec, ...] = (
         help="Used when the primary classifier model is unavailable.",
     ),
     SettingSpec(
+        key="classifier_budget_ms",
+        env="SMART_ROUTER_CLASSIFIER_BUDGET_MS",
+        type="int",
+        default=0,
+        label="Total LLM classifier budget (milliseconds)",
+        group="Classifier",
+        help="Opt-in wall-clock budget shared by triage, fallback, and refinement. "
+        "On expiry, keep completed triage or use the usual keyword fallback. "
+        "0 keeps the existing per-attempt timeouts only.",
+        validate=_reject_negative,
+    ),
+    SettingSpec(
         key="classifier_refine_model",
         env="SMART_ROUTER_CLASSIFIER_REFINE_MODEL",
         type="str",
