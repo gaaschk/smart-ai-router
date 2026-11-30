@@ -1441,6 +1441,7 @@ async def chat_completions(request: Request):
                 # pass fires on a small minority of prompts. See
                 # classify_profile_two_speed().
                 lambda: _refine_target(cr),
+                budget_seconds=_settings.get_int("classifier_budget_ms") / 1000,
             )
         _overhead.record(
             cr,

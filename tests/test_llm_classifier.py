@@ -624,3 +624,83 @@ def test_advisory_matches_a_bare_name_against_a_prefixed_catalog_value(monkeypat
     Comparing them naively would warn about every correctly-configured host."""
     monkeypatch.setenv("SMART_ROUTER_CLASSIFIER_MODEL", "qwen2.5:3b-instruct")
     assert classifier_advisory([_catalog_spec("ollama/qwen2.5:3b-instruct")]) == ""
+
+
+def test_classifier_budget_cancels_stalled_triage_and_does_not_restart_clock(monkeypatch):
+    import smart_ai_router.llm_classifier as lc
+
+    calls = []
+    cancelled = []
+
+    async def stalled(_prompt, *, model, **_kwargs):
+        calls.append(model)
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.append(model)
+
+    monkeypatch.setattr(lc, "classify_profile_llm", stalled)
+    assert asyncio.run(classify_profile_two_speed(
+        "x", [_TRIAGE, _REFINE], budget_seconds=0.03,
+    )) is None
+    assert calls == cancelled == ["local"]
+
+
+def test_classifier_budget_keeps_triage_if_refinement_stalls(monkeypatch):
+    import smart_ai_router.llm_classifier as lc
+
+    triage = _profile(("math_formal", "frontier"))
+    cancelled = []
+
+    async def probe(_prompt, *, model, **_kwargs):
+        if model == "local":
+            return triage
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.append(model)
+
+    monkeypatch.setattr(lc, "classify_profile_llm", probe)
+    assert asyncio.run(classify_profile_two_speed(
+        "x", [_TRIAGE], lambda: _REFINE, budget_seconds=0.05,
+    )) == (triage, "llm")
+    assert cancelled == ["big"]
+
+
+def test_classifier_budget_still_tries_fallback_after_quick_failure(monkeypatch):
+    import smart_ai_router.llm_classifier as lc
+
+    triage = _profile(("general_knowledge", "surface"))
+
+    async def probe(_prompt, *, model, **_kwargs):
+        return None if model == "local" else triage
+
+    monkeypatch.setattr(lc, "classify_profile_llm", probe)
+    assert asyncio.run(classify_profile_two_speed(
+        "x", [_TRIAGE, _REFINE], budget_seconds=1,
+    )) == (triage, "llm-refined")
+
+
+def test_parent_cancellation_is_not_swallowed_by_classifier_budget(monkeypatch):
+    import smart_ai_router.llm_classifier as lc
+
+    async def exercise():
+        began = asyncio.Event()
+
+        async def stalled(*_args, **_kwargs):
+            began.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(lc, "classify_profile_llm", stalled)
+        task = asyncio.create_task(classify_profile_two_speed(
+            "x", [_TRIAGE], budget_seconds=1,
+        ))
+        await began.wait()
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            return
+        raise AssertionError("Parent cancellation was not propagated")
+
+    asyncio.run(exercise())
