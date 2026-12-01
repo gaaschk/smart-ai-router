@@ -156,6 +156,25 @@ class MatrixStore(ABC):
         empty list means "no profile traffic yet", not "no traffic".
         """
 
+    def profile_coverage(self) -> dict:
+        """How much of the catalog's profile *shape* has actually been judged.
+
+        Routing quality rests on model profiles: benchmarks own the level, but
+        the shape (which fields a model is strong or weak in) comes from the cue
+        table unless the LLM rater has judged the model. Until now there was no
+        number answering "how good are the profiles right now" — this is it.
+
+        Returns {"models": total, "rated": n, "rules_only": n, "flat": n}.
+        `rated` counts models carrying an LLM shape judgment; `flat` counts
+        models whose deterministic profile is (near-)identical across every
+        field — the signature of a blurb that matched no cue, the exact case
+        profile routing exists to eliminate. `rules_only` is the rest: shaped
+        by the cue table, never judged. The three buckets partition `models`.
+        Concrete stores override this; the default returns an empty report
+        rather than pretending.
+        """
+        return {"models": 0, "rated": 0, "rules_only": 0, "flat": 0}
+
     @abstractmethod
     def overview_flows(self, *, since_ts: str) -> dict:
         """Per-user aggregates for the dashboard overview: {"by_user": [...]}.

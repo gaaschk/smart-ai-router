@@ -932,6 +932,88 @@ class SqliteStore(MatrixStore):
             ).fetchone()
         return float(row["spend"] or 0.0)
 
+    def profile_coverage(self) -> dict:
+        """Gauge of profile *shape* coverage across the catalog.
+
+        Returns a richer structure than the original 2026-09 release:
+
+        {
+            "models": <int>,
+            "rated": <int>,
+            "rules_only": <int>,
+            "flat": <int>,
+            "missing_desc": <int>,
+            "fractions": {
+                "rated": <float>,
+                "rules_only": <float>,
+                "flat": <float>,
+                "missing_desc": <float>,
+            },
+        }
+
+        Definitions of the buckets (identical to the original logic with two
+        additions):
+
+        - `rated`         — profile_ratings_json present → an LLM judged the shape.
+        - `flat`          — no ratings *and* the deterministic baseline profile is
+                             (near-)identical across every field (≤0.02 spread).
+        - `rules_only`    — shaped by the cue table, never judged (`models ‑ rated ‑ flat`).
+        - `missing_desc`  — provider blurb (`description`) is empty *or* only
+                             whitespace. A stale or missing description deprives
+                             the cue table and rater of signal, so we surface it
+                             next to the shape buckets.
+
+        The comparison for `flat` still uses the *baseline* profile
+        (profile_json) so an LLM-rated model's composed spread can neither mask
+        nor invent flatness. Fractions are simple ratios over `models`, rounded
+        to two decimal places so the API stays compact and stable for tests.
+        """
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT profile_json, profile_ratings_json, description FROM models"
+            ).fetchall()
+
+        total = rated = flat = missing_desc = 0
+        for row in rows:
+            total += 1
+            desc = (row["description"] or "").strip()
+            if not desc:
+                missing_desc += 1
+
+            if (row["profile_ratings_json"] or "").strip():
+                rated += 1
+                continue
+            raw = (row["profile_json"] or "").strip()
+            if not raw:
+                continue  # pre-profiling row: neither flat nor shaped yet
+            try:
+                profile = json.loads(raw)
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(profile, dict) or not profile:
+                continue
+            values = [v for v in profile.values() if isinstance(v, (int, float))]
+            if len(values) >= 2 and (max(values) - min(values)) < 0.02:
+                flat += 1
+
+        def _frac(n: int) -> float:
+            return round(n / total, 4) if total else 0.0
+
+        report = {
+            "models": total,
+            "rated": rated,
+            "rules_only": total - rated - flat,
+            "flat": flat,
+            "missing_desc": missing_desc,
+            "fractions": {
+                "rated": _frac(rated),
+                "rules_only": _frac(total - rated - flat),
+                "flat": _frac(flat),
+                "missing_desc": _frac(missing_desc),
+            },
+        }
+        return report
+
     def usage_profiles(
         self, *, since_ts: str = "", limit: int = 200
     ) -> list[dict]:

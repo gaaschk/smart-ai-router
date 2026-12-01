@@ -142,6 +142,10 @@ def _expect_http_url(value: str) -> None:
 
 # The registry. Order here is the order the UI renders. Keep keys stable — they
 # are the DB primary keys and the JSON field names in the settings API.
+# Groups with their own module under settings_specs/ are imported and spliced in
+# at the position they held before the split, so the UI order is unchanged.
+from smart_ai_router.settings_specs.agent_tools import SPECS as _AGENT_TOOLS_SPECS
+
 SPECS: tuple[SettingSpec, ...] = (
     SettingSpec(
         key="model_denylist",
@@ -385,26 +389,7 @@ SPECS: tuple[SettingSpec, ...] = (
         group="Files",
         help="Rasterization resolution for OCR; higher is slower but sharper.",
     ),
-    SettingSpec(
-        key="bash_timeout_s",
-        env="SMART_ROUTER_BASH_TIMEOUT_S",
-        type="int",
-        default=30,
-        label="Bash tool timeout (s)",
-        group="Agent tools",
-        help="Wall-clock limit for a single sandboxed bash command.",
-    ),
-    SettingSpec(
-        key="enable_bash",
-        env="SMART_ROUTER_ENABLE_BASH",
-        type="bool",
-        default=False,
-        label="Enable sandboxed bash tool",
-        group="Agent tools",
-        help="Allow agent mode to execute shell commands in the sandbox. "
-        "Security-sensitive: this turns on code execution.",
-        sensitive=True,
-    ),
+    *_AGENT_TOOLS_SPECS,
     # ── Public access ───────────────────────────────────────────────────────────
     # An anonymous visitor spends the operator's money, so every setting here is a
     # ceiling and the feature ships off. See public_access.py for the policy these
@@ -756,6 +741,21 @@ SPECS: tuple[SettingSpec, ...] = (
         "classification latency starts showing up in replies. Too high on a client "
         "that changes subject often will over-route — the old topic keeps voting.",
         validate=_reject_negative,
+    ),
+    SettingSpec(
+        key="classifier_followup_cache",
+        env="SMART_ROUTER_CLASSIFIER_FOLLOWUP_CACHE",
+        type="bool",
+        default=True,
+        label="Reuse the profile for bare follow-ups ('continue', 'ok')",
+        group="Routing",
+        help="When the newest message is only a go-ahead — 'continue', 'ok', "
+        "'you do it', 'yes' — reuse the profile that routed the previous turn of "
+        "the same conversation instead of classifying it again. The demand hasn't "
+        "changed, so the classifier call (and any refine call) is pure latency and "
+        "overhead. Any other turn, including a short new question, is classified "
+        "as usual, as is any turn where tools or images change. Reused profiles "
+        "show as e.g. 'llm+cache' in X-Classifier and the Usage page.",
     ),
     SettingSpec(
         key="min_tool_health",

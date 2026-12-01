@@ -186,6 +186,16 @@ class CapabilityRouter:
             result.needs_profiling.extend(partial.needs_profiling)
         return result
 
+    def profile_coverage(self) -> dict:
+        """How much of the catalog's profile *shape* has actually been judged.
+
+        The single highest-value visibility number this router was missing:
+        routing quality is a function of how much of the catalog the shape
+        judgment covers, and until now nothing reported that. See
+        MatrixStore.profile_coverage for the bucket definitions.
+        """
+        return self._store.profile_coverage()
+
     # ── Model profile refinement ───────────────────────────────────────────────
 
     async def refine_model_profiles(

@@ -26,21 +26,25 @@ import json
 import logging
 from typing import Any, AsyncIterator, Callable
 
+from smart_ai_router import settings as _settings
 from smart_ai_router import tools as _tools
 
-# Hard ceiling on tool-call rounds per request. Generous enough for real
-# multi-step tasks, low enough to bound cost and stop runaway loops.
-_MAX_ROUNDS = 12
-
-# Shown when a model round returns no content and no tool calls. Emitting
-# *something* matters: a blank assistant bubble is indistinguishable from a
-# crashed stream, and the empty turn used to be appended to the conversation
-# history, degrading every later turn.
-_EMPTY_ANSWER_NOTE = (
+# Default fallback when the operator clears the setting or runs without settings.
+_DEFAULT_EMPTY_ANSWER_NOTE = (
     "_[no answer returned — the model produced no output. This usually means "
     "the output token budget was exhausted (often by a reasoning model's "
     "thinking tokens). Try again, or raise max_tokens.]_"
 )
+
+
+def max_rounds() -> int:
+    """Maximum tool-call rounds for one agent turn, clamped to at least 1."""
+    return max(1, _settings.get_int("agent_max_rounds"))
+
+
+def empty_answer_note() -> str:
+    """Fallback note shown when a round returns neither tool calls nor text."""
+    return _settings.get_str("agent_empty_answer_note") or _DEFAULT_EMPTY_ANSWER_NOTE
 
 
 def _sse(obj: dict) -> bytes:
@@ -118,7 +122,7 @@ async def run_agent_loop(
     req = {**body, "tools": tool_schemas}
     req.pop("tool_choice", None)
 
-    for _round in range(_MAX_ROUNDS):
+    for _round in range(max_rounds()):
         req["messages"] = messages
         # holder[0] receives the reassembled assistant message for this round.
         holder: list[dict] = [{}]
@@ -157,7 +161,7 @@ async def run_agent_loop(
                     # chat died; say so instead. Most common cause is the output
                     # budget being consumed by a reasoning model's thinking
                     # tokens (finish_reason "length").
-                    yield _content_delta(_EMPTY_ANSWER_NOTE)
+                    yield _content_delta(empty_answer_note())
             yield _sse({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
             yield b"data: [DONE]\n\n"
             return
