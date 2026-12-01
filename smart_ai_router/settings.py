@@ -306,6 +306,16 @@ SPECS: tuple[SettingSpec, ...] = (
         help="Used when the primary classifier model is unavailable.",
     ),
     SettingSpec(
+        key="routing_shadow",
+        env="SMART_ROUTER_ROUTING_SHADOW",
+        type="bool",
+        default=False,
+        label="Compare keyword routing in shadow mode",
+        group="Classifier",
+        help="Trace the keyword-only comparison for chat and Responses requests "
+        "without changing live routing or forwarding a second request.",
+    ),
+    SettingSpec(
         key="operations_routing_shadow",
         env="SMART_ROUTER_OPERATIONS_ROUTING_SHADOW",
         type="bool",

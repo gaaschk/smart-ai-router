@@ -1399,6 +1399,7 @@ async def chat_completions(request: Request):
     is_orchestrator = any(m in requested_model for m in _ORCHESTRATOR_MARKERS)
     pool_pin = "" if is_orchestrator else _pool_pin(requested_model)
 
+    routing_shadow = _settings.get_bool("routing_shadow")
     shadow = False
     if _settings.get_bool("operations_routing_shadow"):
         try:
@@ -1444,7 +1445,7 @@ async def chat_completions(request: Request):
     # What routes is the conversation's demand, not this turn's word count — see
     # _classify_text. GBrain keeps reading `prompt_text`, since retrieval and
     # save-back are about the question the user actually asked.
-    classification_started = time.monotonic() if shadow else None
+    classification_started = time.monotonic() if routing_shadow or shadow else None
     classify_text = _classify_text(messages)
     if not prompt_text:
         profile = PromptProfile(domains=(DomainNeed("general_knowledge", "surface"),))
@@ -1657,14 +1658,18 @@ async def chat_completions(request: Request):
     # eligible (RuntimeError) or doesn't clear the bar (`qualified` false) loses
     # the turn to the normal pool instead of degrading it.
     canary = _canary_spec(cr) if is_orchestrator else None
-    decision = None
-    if canary is not None:
-        try:
-            attempt = cr.select_from([canary], profile, **route_kw)
-        except RuntimeError:
-            attempt = None
-        if attempt is not None and attempt.qualified:
-            decision = attempt
+
+    def _pick_canary(routing_profile: PromptProfile):
+        if canary is not None:
+            try:
+                attempt = cr.select_from([canary], routing_profile, **route_kw)
+            except RuntimeError:
+                return None
+            if attempt.qualified:
+                return attempt
+        return None
+
+    decision = _pick_canary(profile)
 
     from smart_ai_router.circuit_breaker import (
         CircuitClient,
@@ -1708,13 +1713,18 @@ async def chat_completions(request: Request):
 
     canary_used = decision is not None
 
-    def _pick(exclude: set[str], *, apply_circuits: bool = True):
+    def _pick(
+        exclude: set[str],
+        *,
+        apply_circuits: bool = True,
+        routing_profile: PromptProfile = profile,
+    ):
         blocked = circuit_exclusions() if apply_circuits else set()
         kw = {**route_kw, "exclude": (exclude | blocked) or None}
         return (
-            cr.select(profile, **kw)
+            cr.select(routing_profile, **kw)
             if candidates is None
-            else cr.select_from(candidates, profile, **kw)
+            else cr.select_from(candidates, routing_profile, **kw)
         )
 
     # Models that have been failing lately sit out, so a broken one costs a single
@@ -1723,14 +1733,25 @@ async def chat_completions(request: Request):
     cooling = cr.cooling_models(
         window_s=_settings.get_int("failure_cooldown_minutes") * 60, min_failures=2
     )
+
+    def _pick_available(routing_profile: PromptProfile):
+        try:
+            return _pick(cooling, routing_profile=routing_profile), cooling
+        except RuntimeError:
+            if not cooling:
+                raise
+            return _pick(set(), routing_profile=routing_profile), set()
+
+    shadow_kind = (
+        "orchestrator"
+        if is_orchestrator
+        else "pinned_pool"
+        if pool_pin
+        else "open_pool"
+    )
     try:
         if decision is None:
-            try:
-                decision = _pick(cooling)
-            except RuntimeError:
-                if not cooling:
-                    raise
-                decision = _pick(set())
+            decision, _ = _pick_available(profile)
     except RuntimeError as exc:
         # Diagnose with the same pool/scope/capabilities but no circuit filter.
         # This is selection only: never dispatch to the blocked provider. An
@@ -1743,6 +1764,15 @@ async def chat_completions(request: Request):
                 pass
             else:
                 status = 503
+        if routing_shadow:
+            trace_event(
+                request,
+                "routing_shadow",
+                mode=shadow_kind,
+                classifier=classifier_used,
+                classification_ms=classification_ms,
+                outcome="live_selection_failed",
+            )
         raise HTTPException(status_code=status, detail=str(exc))
     routed_model = decision.model
     request.state.routed_model = routed_model
@@ -1755,11 +1785,45 @@ async def chat_completions(request: Request):
         agent=agent_mode,
     )
 
+    if routing_shadow:
+        started = time.monotonic()
+        comparison = None
+        try:
+            # If the live request already used keywords (or the empty-prompt
+            # default), replaying the same selector would add no information.
+            if classifier_used in {"keyword", "default"}:
+                comparison = decision
+            else:
+                keyword_profile = classify_profile(classify_text)
+                comparison = _pick_canary(keyword_profile)
+                if comparison is None or comparison.model in circuit_exclusions():
+                    comparison, _ = _pick_available(keyword_profile)
+            outcome = "compared"
+        except RuntimeError:
+            comparison = None
+            outcome = "no_keyword_candidate"
+        except Exception:  # diagnostics must never affect the response
+            comparison = None
+            outcome = "comparison_failed"
+        trace_event(
+            request,
+            "routing_shadow",
+            mode=shadow_kind,
+            classifier=classifier_used,
+            classification_ms=classification_ms,
+            outcome=outcome,
+            actual_model=routed_model,
+            actual_qualified=decision.qualified,
+            keyword_model=comparison.model if comparison else None,
+            keyword_qualified=comparison.qualified if comparison else None,
+            comparison_ms=round((time.monotonic() - started) * 1000),
+        )
+
     if shadow:
         # Shadow never replaces decision, and dispatch/fallback use the usual profile.
         try:
-            kw = {**route_kw, "exclude": cooling | circuit_exclusions()}
-            baseline = cr.select(ops_shadow.PROFILE, **kw)
+            baseline, exclusions = _pick_available(ops_shadow.PROFILE)
+            kw = {**route_kw, "exclude": exclusions | circuit_exclusions()}
             weighted = None
             evidence = ops_shadow.ranked_evidence(
                 _settings.get_str("operations_shadow_evidence")
