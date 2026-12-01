@@ -71,6 +71,18 @@ def _denylisted() -> tuple[str, ...]:
     return tuple(s.strip().lower() for s in raw.split(",") if s.strip())
 
 
+def explicit_only_patterns() -> tuple[str, ...]:
+    return tuple(
+        token.strip().lower()
+        for token in _settings.get_str("explicit_only_models").split(",")
+        if token.strip()
+    )
+
+
+def is_explicit_only(model: str) -> bool:
+    return any(token in model.lower() for token in explicit_only_patterns())
+
+
 def _agent_denylisted() -> tuple[str, ...]:
     """Substrings of model `value`s to never route to *in agent mode*.
 
@@ -372,6 +384,7 @@ def select_from(
     scope: ModelScope | None = None,
     thresholds: dict[str, float] | None = None,
     agent_mode: bool = False,
+    allow_explicit_only: bool = False,
 ) -> RouteDecision:
     """select() against an explicit candidate list instead of a store.
 
@@ -394,6 +407,7 @@ def select_from(
         scope=scope,
         thresholds=thresholds,
         agent_mode=agent_mode,
+        allow_explicit_only=allow_explicit_only,
     )
 
 
@@ -412,6 +426,7 @@ def _select(
     scope: ModelScope | None = None,
     thresholds: dict[str, float] | None = None,
     agent_mode: bool = False,
+    allow_explicit_only: bool = False,
 ) -> RouteDecision:
     """The matcher, against an explicit {field: minimum score} map.
 
@@ -428,6 +443,7 @@ def _select(
     min_agentic: float = thr.get("min_agentic", AGENTIC_FLOOR)
     _exclude = exclude or set()
     _deny = _denylisted()
+    _explicit = () if allow_explicit_only else explicit_only_patterns()
     _agent_deny = _agent_denylisted() if agent_mode else ()
     min_tps: float = max(0.0, float(_settings.get_int("min_tokens_per_second")))
     assumed_local_tps: float = max(0.0, float(_settings.get_int("assumed_local_tps")))
@@ -526,6 +542,8 @@ def _select(
         if spec.value in _exclude:
             return False
         if _deny and any(d in spec.value.lower() for d in _deny):
+            return False
+        if any(token in spec.value.lower() for token in _explicit):
             return False
         if _agent_deny and any(d in spec.value.lower() for d in _agent_deny):
             return False
