@@ -6,6 +6,7 @@ thin wrapper around the exact logic that used to live inline in api.proxy.  It
 accepts simple primitives so callers don't need to import half the proxy
 module and risk a cycle.
 """
+
 from __future__ import annotations
 
 from typing import List, Dict

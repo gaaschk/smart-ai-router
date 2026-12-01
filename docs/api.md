@@ -252,6 +252,62 @@ curl -X PUT http://localhost:8001/api/providers/openrouter \
 curl -X POST http://localhost:8001/api/sync -H 'Content-Type: application/json' -d '{}'
 ```
 
+### Routing shadow pilot: all chat and Responses routing
+
+Enable `routing_shadow` in Settings (off by default) to record a `routing_shadow`
+event for Chat Completions and Responses requests that reach model selection,
+including streaming, tool use, and vendor-pinned pools. It compares the live first
+pick with the one the existing keyword classifier would make. It uses the
+same capability, key scope, candidate pool, circuit, and cooldown rules,
+including the same orchestrator canary assignment. Requests already routed
+with keywords or the empty-prompt default do not repeat selection.
+
+The trace includes the request ID, routing mode, classifier method and time,
+the two model picks and whether each cleared its profile's qualification bar,
+and comparison time. It does not record prompts, labels inferred from them,
+account identifiers, or responses. An unsuccessful selection is marked as
+such. Endpoints that do not use chat model selection (such as embeddings) and
+requests rejected before selection have no comparison. The shadow candidate
+is never called, so the trace cannot prove answer quality or provider latency.
+This setting does not enable classifier bypass or change live routing.
+
+### Operations routing shadow pilot
+
+Enable `operations_routing_shadow` in Settings (off by default). The router
+recognizes the lab's existing authenticated, nonstreaming `smart-auto` Operations
+request with memory off, the exact system template, and either known strict
+response schema. No client option or header is added. Unknown templates and
+ordinary JSON requests use the normal path. Even on a match the original
+classifier and provider still run exactly as before, with no second provider call.
+
+The `operations_routing_shadow` trace event reports classifier time, the actual
+first pick, the hypothetical fixed-profile pick, and, if evaluated models are
+configured, the weighted hypothetical pick. It does not log prompts. Configure
+`operations_shadow_evidence` with offline workload evaluations, for example
+(the values are illustrative, not measurements):
+
+```json
+{
+  "weights": {"correct": 6, "on_time": 2, "latency": 1, "cost": 1},
+  "models": {
+    "openrouter/vendor/model": {
+      "samples": 30,
+      "correct": 0.97,
+      "on_time": 0.97,
+      "p95_seconds": 6,
+      "usd_per_correct_on_time": 0.001
+    }
+  }
+}
+```
+
+Rates are fractions. The pilot ranks only candidates with at least 20 samples,
+85% correctness, 90% on-time delivery, and p95 within 30 seconds; these are
+initial evaluation floors, not claims about production. Normal key scope,
+capability, competence, health, and circuit constraints still apply. No
+evidence means no weighted recommendation. This pilot does not enforce an
+upstream deadline or activate classifier bypass.
+
 ## Models
 
 ```bash
@@ -365,7 +421,9 @@ This is the browser's own speech recognition and synthesis, not a speech-to-spee
 Two requirements, both browser-side:
 
 - **A secure context.** `http://localhost:8001` counts; `http://your-host.local:8001` does not, and the microphone is blocked there. Put the router behind TLS to use voice from another machine.
-- **A browser with a speech engine.** Use **Safari** (Apple's recogniser) or **Chrome** (Google's). **Opera, Brave and Vivaldi are Chromium without that access** — they expose the `SpeechRecognition` interface, accept the request, and then never report anything at all. The page detects that by timing out and says so, rather than sitting on "Starting…" forever.
+- **A browser with a speech engine.** Use **Safari** (Apple's recogniser) or **Chrome** (Google's). Some Chromium builds expose `SpeechRecognition` without a working recognition service. The page detects that by timing out and says so, rather than sitting on "Starting…" forever.
+
+See the [browser compatibility matrix and verification checklist](browser-compatibility.md). Browser speech recognition may send audio to the browser vendor even when the router uses a local model.
 
 ### Model-native voice (🔊 Talk — admin only)
 
@@ -475,3 +533,23 @@ curl http://localhost:8001/api/updates
 curl -X POST http://localhost:8001/api/updates/apply
 ```
 
+
+### Trace a model request
+
+For `POST /v1/chat/completions` and `POST /v1/responses`, the router echoes a
+single valid UUID supplied in `X-Request-ID`, or assigns a new UUID. Generate
+the ID on the client so you still have it when no response arrives.
+
+On the server, search stderr for the ID in `[request_trace]` JSON records.
+Records distinguish request receipt, selection, each upstream attempt,
+fallback, response headers and first bytes, and the final delivery outcome.
+Upstream exception class names (for example, `ReadTimeout`) are logged without
+provider response bodies, prompts, or credentials. Timing fields use a
+monotonic clock; `timestamp` is Unix time for cross-log comparison. For
+streaming, the first response bytes can be a heartbeat; upstream headers and
+stream errors are logged separately. Disconnect and upstream cancellation are
+separate events: observing a disconnect does not guarantee the provider stopped.
+
+For requests that should not read or write GBrain, send
+`X-Smart-Router-Memory: off`. The response echoes the effective mode. This
+does not change router usage accounting or Responses API storage.

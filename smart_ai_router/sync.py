@@ -5,11 +5,13 @@ the provider catalog directly.
 
 Returns a SyncResult with counts of added/updated models and any errors.
 """
+
 from __future__ import annotations
 
 import dataclasses
 import json
 import urllib.request
+from urllib.parse import urlsplit
 from dataclasses import dataclass, field
 
 from smart_ai_router.models import ModelSpec
@@ -221,9 +223,9 @@ def sync_from_providers(
 # past anything a chat reply needs.
 _BEDROCK_CLAUDE_MODELS = [
     # (model_id, ctx_k, cost_input, cost_output, max_output)
-    ("us.anthropic.claude-haiku-4-5",   200, 1.0,  5.0, 32000),
+    ("us.anthropic.claude-haiku-4-5", 200, 1.0, 5.0, 32000),
     ("us.anthropic.claude-sonnet-4-6", 1000, 3.0, 15.0, 32000),
-    ("us.anthropic.claude-opus-4-8",   1000, 5.0, 25.0, 32000),
+    ("us.anthropic.claude-opus-4-8", 1000, 5.0, 25.0, 32000),
 ]
 
 
@@ -272,6 +274,16 @@ def _sync_bedrock(store: MatrixStore, result: SyncResult) -> None:
 # could never route locally — both silently fell through to paid providers.
 
 
+def _open_provider_http(request: urllib.request.Request, *, timeout: int):
+    """Provider catalog transport accepts HTTP(S), never local/custom schemes."""
+    parsed = urlsplit(request.full_url)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError("Provider URL must use http or https with a hostname")
+    # Scheme validated above; urllib's redirect handler rejects non-HTTP(S)/FTP
+    # redirects. Provider configuration remains operator-controlled.
+    return urllib.request.urlopen(request, timeout=timeout)  # nosec B310
+
+
 def _ollama_details(base_url: str, name: str, timeout: int) -> tuple[list[str], int]:
     """Fetch (capabilities, context_length) for one installed model.
 
@@ -288,7 +300,7 @@ def _ollama_details(base_url: str, name: str, timeout: int) -> tuple[list[str], 
                 "Content-Type": "application/json",
             },
         )
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with _open_provider_http(req, timeout=timeout) as r:
             info = json.load(r)
     except Exception:
         return [], 0
@@ -318,7 +330,7 @@ def _sync_ollama(
             f"{base_url}/api/tags",
             headers={"User-Agent": "smart-ai-router"},
         )
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with _open_provider_http(req, timeout=timeout) as r:
             tags = json.load(r)
     except Exception as e:
         result.errors.append(f"Ollama: {e}")
@@ -375,6 +387,7 @@ def _sync_ollama(
 
 # ── OpenRouter ────────────────────────────────────────────────────────────────
 
+
 def _sync_openrouter(
     store: MatrixStore,
     api_key: str,
@@ -389,7 +402,7 @@ def _sync_openrouter(
                 "Authorization": f"Bearer {api_key}",
             },
         )
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with _open_provider_http(req, timeout=timeout) as r:
             catalog = json.load(r)
     except Exception as e:
         result.errors.append(f"OpenRouter: {e}")
@@ -409,7 +422,7 @@ def _sync_openrouter(
         # them is a preference, so this is a hard filter rather than a denylist.
         if mid.endswith(":batch"):
             continue
-        arch = (m.get("architecture") or {})
+        arch = m.get("architecture") or {}
         modality = arch.get("modality", "text->text")
         # Accept any text-in / text-out model (e.g. text->text,
         # text+image->text, text+image+file->text). Reject models that

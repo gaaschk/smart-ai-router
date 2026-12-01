@@ -1,4 +1,5 @@
 """Agent tool–related SettingSpec definitions."""
+
 from __future__ import annotations
 
 from smart_ai_router.settings import SettingSpec, _reject_negative

@@ -4,6 +4,7 @@ Each submodule defines a SPECS tuple of SettingSpec describing one logical
 settings group. Import here and flatten so smart_ai_router.settings can pull in
 all groups without knowing their internal names.
 """
+
 from __future__ import annotations
 
 from typing import Tuple
@@ -18,6 +19,4 @@ from .agent_tools import SPECS as _AGENT_TOOLS_SPECS
 # When additional groups are split out, list them above and extend the SPECS
 # aggregation below.
 
-SPECS: Tuple[SettingSpec, ...] = (
-    *_AGENT_TOOLS_SPECS,
-)
+SPECS: Tuple[SettingSpec, ...] = (*_AGENT_TOOLS_SPECS,)

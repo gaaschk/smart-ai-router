@@ -36,6 +36,7 @@ What else forces a fresh profile
 
 Process-local, bounded LRU, lock-guarded. Nothing here raises.
 """
+
 from __future__ import annotations
 
 import hashlib
@@ -134,7 +135,8 @@ def _text_of(msg: dict) -> str:
         return content
     if isinstance(content, list):
         return " ".join(
-            part.get("text", "") for part in content
+            part.get("text", "")
+            for part in content
             if isinstance(part, dict) and part.get("type") == "text"
         )
     return ""
@@ -198,6 +200,10 @@ def store(
     label = classifier.removesuffix(CACHE_LABEL_SUFFIX)
     _cache.put(
         _key(user, turns),
-        CachedProfile(profile=profile, classifier=label,
-                      client_tools=client_tools, has_image=has_image),
+        CachedProfile(
+            profile=profile,
+            classifier=label,
+            client_tools=client_tools,
+            has_image=has_image,
+        ),
     )

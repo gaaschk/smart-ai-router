@@ -6,6 +6,7 @@ table plus the optional LLM rater own the shape. Until now nothing answered
 LLM-rated, cue-table-only, and flat (the no-cue-matched signature that makes a
 model look equally good at everything).
 """
+
 from smart_ai_router.models import ModelSpec
 from smart_ai_router.store.sqlite_store import SqliteStore
 from smart_ai_router.taxonomy import FIELD_KEYS
@@ -65,10 +66,13 @@ def test_shaped_profile_counts_as_rules_only():
 
 def test_rated_model_is_counted_even_when_composed_profile_is_flat():
     store = SqliteStore(":memory:")
-    store.upsert_model(_spec(
-        "m/rated", {f: 0.72 for f in FIELD_KEYS},
-        profile_ratings={"medicine_health": "unsuited"},
-    ))
+    store.upsert_model(
+        _spec(
+            "m/rated",
+            {f: 0.72 for f in FIELD_KEYS},
+            profile_ratings={"medicine_health": "unsuited"},
+        )
+    )
     cov = store.profile_coverage()
     assert cov["models"] == 1
     assert cov["rated"] == 1
@@ -88,7 +92,9 @@ def test_mixed_catalog_counts_each_model_once():
     shaped["law_regulatory"] = 0.55
     store.upsert_model(_spec("m/a", flat))
     store.upsert_model(_spec("m/b", shaped))
-    store.upsert_model(_spec("m/c", shaped, profile_ratings={"math_formal": "specialty"}))
+    store.upsert_model(
+        _spec("m/c", shaped, profile_ratings={"math_formal": "specialty"})
+    )
     cov = store.profile_coverage()
     assert cov["models"] == 3
     assert cov["rated"] == 1

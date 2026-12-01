@@ -13,6 +13,7 @@ saved in the UI takes precedence the moment it lands (values are read uncached).
 Tests that don't bind a store still get env → default resolution, so nothing
 that relied on env vars breaks.
 """
+
 from __future__ import annotations
 
 import os
@@ -84,6 +85,7 @@ def _reject_negative(value: str) -> None:
 
 def _validate_subscription_cost(value: str) -> None:
     import math
+
     if not math.isfinite(float(value)) or float(value) < 0:
         raise ValueError("Annual subscription cost must be finite and zero or greater")
 
@@ -306,6 +308,48 @@ SPECS: tuple[SettingSpec, ...] = (
         label="Classifier fallback model",
         group="Classifier",
         help="Used when the primary classifier model is unavailable.",
+    ),
+    SettingSpec(
+        key="routing_shadow",
+        env="SMART_ROUTER_ROUTING_SHADOW",
+        type="bool",
+        default=False,
+        label="Compare keyword routing in shadow mode",
+        group="Classifier",
+        help="Trace the keyword-only comparison for chat and Responses requests "
+        "without changing live routing or forwarding a second request.",
+    ),
+    SettingSpec(
+        key="operations_routing_shadow",
+        env="SMART_ROUTER_OPERATIONS_ROUTING_SHADOW",
+        type="bool",
+        default=False,
+        label="Compare Operations routing in shadow mode",
+        group="Classifier",
+        help="Trace the candidate for recognized Operations requests without "
+        "changing live routing or forwarding a second request.",
+    ),
+    SettingSpec(
+        key="operations_shadow_evidence",
+        env="SMART_ROUTER_OPERATIONS_SHADOW_EVIDENCE",
+        type="str",
+        default="{}",
+        label="Operations shadow evaluation evidence",
+        group="Classifier",
+        help="Optional JSON evidence and weights for weighted Operations comparison. "
+        "Use only measured, workload-specific data.",
+    ),
+    SettingSpec(
+        key="classifier_budget_ms",
+        env="SMART_ROUTER_CLASSIFIER_BUDGET_MS",
+        type="int",
+        default=0,
+        label="Total LLM classifier budget (milliseconds)",
+        group="Classifier",
+        help="Opt-in wall-clock budget shared by triage, fallback, and refinement. "
+        "On expiry, keep completed triage or use the usual keyword fallback. "
+        "0 keeps the existing per-attempt timeouts only.",
+        validate=_reject_negative,
     ),
     SettingSpec(
         key="classifier_refine_model",
@@ -636,9 +680,13 @@ SPECS: tuple[SettingSpec, ...] = (
         "bracketed delivery tags like [whispering].",
     ),
     SettingSpec(
-        key="elevenlabs_annual_cost_usd", env="ELEVENLABS_ANNUAL_COST_USD",
-        type="float", default=235.40, label="ElevenLabs annual subscription (USD)",
-        group="Voice", help="Your annual bill, including tax if desired. Shown divided by 12; separate from router request costs.",
+        key="elevenlabs_annual_cost_usd",
+        env="ELEVENLABS_ANNUAL_COST_USD",
+        type="float",
+        default=235.40,
+        label="ElevenLabs annual subscription (USD)",
+        group="Voice",
+        help="Your annual bill, including tax if desired. Shown divided by 12; separate from router request costs.",
         validate=_validate_subscription_cost,
     ),
     SettingSpec(
@@ -793,6 +841,77 @@ SPECS: tuple[SettingSpec, ...] = (
         validate=_reject_negative,
     ),
     SettingSpec(
+        key="provider_circuit_enabled",
+        env="SMART_ROUTER_PROVIDER_CIRCUIT_ENABLED",
+        type="bool",
+        default=False,
+        label="Provider availability circuits",
+        group="Routing",
+        help="Opt-in process-local provider outage protection for Chat/Responses and agent rounds. "
+        "Opens on transport errors, HTTP429 or5xx; permits one recovery probe. "
+        "Does not change model semantic health. Restart clears these circuits.",
+    ),
+    SettingSpec(
+        key="circuit_openrouter_failures",
+        env="SMART_ROUTER_CIRCUIT_OPENROUTER_FAILURES",
+        type="int",
+        default=5,
+        label="openrouter circuit failure threshold",
+        group="Routing",
+        help="Positive provider circuit parameter; values below one are treated as one.",
+        validate=_reject_negative,
+    ),
+    SettingSpec(
+        key="circuit_openrouter_recovery_seconds",
+        env="SMART_ROUTER_CIRCUIT_OPENROUTER_RECOVERY_SECONDS",
+        type="int",
+        default=60,
+        label="openrouter circuit recovery seconds",
+        group="Routing",
+        help="Positive provider circuit parameter; values below one are treated as one.",
+        validate=_reject_negative,
+    ),
+    SettingSpec(
+        key="circuit_ollama_failures",
+        env="SMART_ROUTER_CIRCUIT_OLLAMA_FAILURES",
+        type="int",
+        default=3,
+        label="ollama circuit failure threshold",
+        group="Routing",
+        help="Positive provider circuit parameter; values below one are treated as one.",
+        validate=_reject_negative,
+    ),
+    SettingSpec(
+        key="circuit_ollama_recovery_seconds",
+        env="SMART_ROUTER_CIRCUIT_OLLAMA_RECOVERY_SECONDS",
+        type="int",
+        default=30,
+        label="ollama circuit recovery seconds",
+        group="Routing",
+        help="Positive provider circuit parameter; values below one are treated as one.",
+        validate=_reject_negative,
+    ),
+    SettingSpec(
+        key="circuit_bedrock_failures",
+        env="SMART_ROUTER_CIRCUIT_BEDROCK_FAILURES",
+        type="int",
+        default=10,
+        label="bedrock circuit failure threshold",
+        group="Routing",
+        help="Positive provider circuit parameter; values below one are treated as one.",
+        validate=_reject_negative,
+    ),
+    SettingSpec(
+        key="circuit_bedrock_recovery_seconds",
+        env="SMART_ROUTER_CIRCUIT_BEDROCK_RECOVERY_SECONDS",
+        type="int",
+        default=120,
+        label="bedrock circuit recovery seconds",
+        group="Routing",
+        help="Positive provider circuit parameter; values below one are treated as one.",
+        validate=_reject_negative,
+    ),
+    SettingSpec(
         key="failover_attempts",
         env="SMART_ROUTER_FAILOVER_ATTEMPTS",
         type="int",
@@ -822,16 +941,12 @@ SPECS: tuple[SettingSpec, ...] = (
         env="SMART_ROUTER_TOOL_STALL_MAX_TOKENS",
         type="int",
         default=96,
-        label="Count a tool turn as stalled below (tokens)",
+        label="Legacy tool-stall token threshold (unused)",
         group="Routing",
-        help="How short a reply has to be, with tools offered and no tool call "
-        "emitted, before it counts as a stall rather than a brief answer. This is "
-        "a calibration knob and the default is a starting point, not a truth: what "
-        "a stalled reply looks like depends on your clients, since a coding agent's "
-        "shortest useful turn is longer than a chat UI's. Raise it if models are "
-        "being blamed for terse answers; lower it if real stalls are slipping "
-        "through. The observed case that prompted it: a local 30B handed a planning "
-        "prompt returned 52 and 82 tokens, twice, after two minutes each.",
+        help="Retained for compatibility with saved settings. Tool health now counts "
+        "empty replies and recognized unexecutable tool-call text as stalls; "
+        "nonempty final answers are independent of token count. This value no "
+        "longer changes classification.",
         validate=_reject_negative,
     ),
     SettingSpec(
@@ -1080,8 +1195,14 @@ def normalize(key: str, value: Any) -> str:
     if spec is None:
         raise ValueError(f"unknown setting {key!r}")
     if spec.secret:
-        if not isinstance(value, str) or len(value) > 512 or any(c in value for c in "\r\n"):
-            raise ValueError(f"{key} expects a single-line credential of at most 512 characters")
+        if (
+            not isinstance(value, str)
+            or len(value) > 512
+            or any(c in value for c in "\r\n")
+        ):
+            raise ValueError(
+                f"{key} expects a single-line credential of at most 512 characters"
+            )
         return value.strip()
     if spec.type == "bool":
         if isinstance(value, bool):

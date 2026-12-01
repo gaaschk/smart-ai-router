@@ -16,6 +16,7 @@ Supported provider prefixes in the routed model value:
   ollama/<model>               -> stored ollama base_url (default http://localhost:11434)
   bedrock/<model>              -> https://bedrock-runtime.{region}.amazonaws.com/openai/v1
 """
+
 from __future__ import annotations
 
 from functools import partial
@@ -36,22 +37,13 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from smart_ai_router import capture as _capture
 from smart_ai_router import helper_models as _helpers
 from smart_ai_router import overhead as _overhead
+from smart_ai_router import ops_shadow
 from smart_ai_router import profile_cache as _profile_cache
 from smart_ai_router import public_access as _public
 from smart_ai_router import self_signup as _signup
 from smart_ai_router import settings as _settings
-# Helpers extracted to dedicated modules for reuse/clarity.
-from smart_ai_router import proxy_body as _pb
-from smart_ai_router.proxy_headers import header_safe as _header_safe
-# Re-export the helpers under their historical names so the extensive
-# test-suite (and other internal imports) keep passing unchanged.
-_default_max_tokens = _pb._default_max_tokens  # noqa: N816 - preserve legacy
-_output_budget = _pb._output_budget            # noqa: N816
-_drop_unsupported = _pb._drop_unsupported      # noqa: N816
-_supports_cache_control = _pb._supports_cache_control  # noqa: N816
-_cache_marked = _pb._cache_marked              # noqa: N816
-_inject_cache_breakpoints = _pb._inject_cache_breakpoints  # noqa: N816
 from smart_ai_router.agent_loop import run_agent_loop
+from smart_ai_router.api.request_trace import TracedUpstream, trace_event
 from smart_ai_router.classifier import classify_profile, is_actionable
 from smart_ai_router.fileref import FileRefError, contains_image, resolve_file_refs
 from smart_ai_router.gbrain_client import get_client as get_gbrain
@@ -64,6 +56,16 @@ from smart_ai_router.llm_classifier import (
 )
 from smart_ai_router.models import ModelSpec, UsageRecord
 from smart_ai_router.ratelimit import check_rate_limit, window_start_for
+from smart_ai_router.proxy_body import (
+    _cache_marked as _cache_marked,
+    _default_max_tokens as _default_max_tokens,
+    _drop_unsupported as _drop_unsupported,
+    _inject_cache_breakpoints as _inject_cache_breakpoints,
+    _output_budget as _output_budget,
+    _supports_cache_control as _supports_cache_control,
+)
+from smart_ai_router.proxy_headers import build_routing_headers
+from smart_ai_router.proxy_headers import header_safe as _header_safe
 from smart_ai_router.scope import ModelScope, parse_scope
 from smart_ai_router.taxonomy import DomainNeed, PromptProfile
 from smart_ai_router.tools import tool_schemas as _tool_schemas
@@ -84,10 +86,14 @@ def _agent_tool_schemas(user: str = "") -> list[dict]:
 def _audio_followup(messages: list[dict], prompt: str) -> bool:
     """Keep preview selections in agent mode; explicit Agent Off still wins."""
     previous = next((m for m in reversed(messages) if m.get("role") == "assistant"), {})
-    return (
-        "design_voice(" in _message_text(previous)
-        and bool(re.search(r"\b(use|save|choose|select|pick|first|second|third|preview|[123])\b", prompt, re.I))
+    return "design_voice(" in _message_text(previous) and bool(
+        re.search(
+            r"\b(use|save|choose|select|pick|first|second|third|preview|[123])\b",
+            prompt,
+            re.I,
+        )
     )
+
 
 _OPENROUTER_BASE = "https://openrouter.ai/api/v1"
 
@@ -99,9 +105,15 @@ _ORCHESTRATOR_MARKERS = ("smart-orchestrator", "orchestrator")
 # vendor pin) can be told apart from `smart-opnai` (a typo): the typo has to fail
 # loudly, because silently widening to every vendor looks exactly like a pin that
 # worked, and the caller would never learn its restriction was ignored.
-_OPEN_POOL_NAMES = frozenset({
-    "smart", "smart-auto", "smart-all", "smart-router", "smart-worker",
-})
+_OPEN_POOL_NAMES = frozenset(
+    {
+        "smart",
+        "smart-auto",
+        "smart-all",
+        "smart-router",
+        "smart-worker",
+    }
+)
 
 
 def _pool_pin(requested_model: str) -> str:
@@ -113,7 +125,7 @@ def _pool_pin(requested_model: str) -> str:
     name = requested_model.strip().lower().rsplit("@", 1)[-1]
     if not name.startswith("smart-") or name in _OPEN_POOL_NAMES:
         return ""
-    return name[len("smart-"):]
+    return name[len("smart-") :]
 
 
 def _vendor_tokens(spec: ModelSpec) -> set[str]:
@@ -138,12 +150,9 @@ def _pinned_pool(pin: str, models: list[ModelSpec]) -> list[ModelSpec]:
     vendor - those models ship under x-ai and anthropic. Vendor first so an exact
     vendor never loses to a coincidental substring elsewhere in the catalog.
     """
-    return ([s for s in models if pin in _vendor_tokens(s)]
-            or [s for s in models if pin in s.value.lower()])
-
-def _default_max_tokens() -> int:
-    # Delegates to extracted helper (proxy_body._default_max_tokens).
-    return _pb._default_max_tokens()
+    return [s for s in models if pin in _vendor_tokens(s)] or [
+        s for s in models if pin in s.value.lower()
+    ]
 
 
 # Header the chat page sends on its own requests. The distinction matters because
@@ -157,8 +166,9 @@ _UI_CLIENT_VALUE = "ui"
 
 
 def _is_ui_client(request) -> bool:
-    return (request.headers.get(_UI_CLIENT_HEADER) or "").strip().lower() \
-        == _UI_CLIENT_VALUE
+    return (
+        request.headers.get(_UI_CLIENT_HEADER) or ""
+    ).strip().lower() == _UI_CLIENT_VALUE
 
 
 def _rich_output_preamble() -> str:
@@ -214,225 +224,18 @@ def _web_search_plugin(profile, model_value: str) -> list[dict] | None:
     """
     if not _settings.get_bool("web_search_enabled"):
         return None
-    if profile is None or not (profile.needs_current_info()
-                               or "factual_precision" in profile.demands):
+    if profile is None or not (
+        profile.needs_current_info() or "factual_precision" in profile.demands
+    ):
         return None
     if not model_value.startswith("openrouter/"):
         return None
-    return [{
-        "id": "web",
-        "max_results": max(1, _settings.get_int("web_search_max_results")),
-    }]
-
-
-def _output_budget(profile, spec=None) -> int:
-    """Output ceiling for a caller who didn't name one, given what they asked for.
-
-    One number cannot serve both "what's the capital of France" and "write me a
-    short story". Sized for the first, the second comes back a paragraph long and
-    cut mid-sentence; sized for the second, every trivial question carries a
-    budget it will never use - which costs nothing directly, since billing follows
-    the tokens actually written, but on a reasoning model an oversized budget is an
-    invitation to think for a while.
-
-    So the prompt profile decides. It already knows the answer is a document (see
-    `PromptProfile.is_long_form`), and it knew it *before* this function existed -
-    the information was there and simply wasn't being used. Never lowers the
-    ordinary default: an operator who raised that meant it.
-
-    Then the model's own ceiling clamps whatever we arrived at, because asking for
-    more than a model can emit is not a harmless overshoot - several providers
-    reject the call, which turns a long answer into no answer at all. Output limits
-    on the live catalog run from 2048 to 1.8M, so this is the difference between a
-    generous setting and a broken one. `max_output == 0` means the catalog didn't
-    say; we send the budget unclamped, which is right for local models (Ollama
-    treats max_tokens as num_predict and just stops).
-    """
-    base = _default_max_tokens()
-    want = base
-    if profile is not None and profile.is_long_form():
-        want = max(base, _settings.get_int("long_form_max_tokens"))
-    limit = int(getattr(spec, "max_output", 0) or 0)
-    if limit > 0:
-        want = min(want, limit)
-    return max(1, want)
-
-
-# Thinking knobs, in every spelling a client might use: OpenAI's
-# `reasoning_effort`, OpenRouter's `reasoning` config object and its legacy
-# `include_reasoning` bool, and Anthropic's `thinking` (which is what a
-# translation layer in front of the router forwards).
-_REASONING_PARAMS = ("reasoning", "reasoning_effort", "include_reasoning", "thinking")
-
-
-def _drop_unsupported(forward_body: dict, spec) -> list[str]:
-    """Remove params the *routed* model can't take. Returns what was removed.
-
-    The caller names a model class ("smart-worker") and never learns which model
-    answered, so every model-specific knob in its body is a guess about a pick it
-    can't see - and a wrong guess is not ignored, it is a provider 400 that turns
-    a routed request into no answer at all:
-
-        reasoning_effort + a coding prompt → ollama/qwen3-coder:30b
-        → 400 '"qwen3-coder:30b" does not support thinking'
-
-    Only the flags the catalog actually tracks can be filtered honestly, so this
-    is deliberately narrow - a knob we have no capability bit for is left alone
-    rather than guessed at. An unknown spec (`None`) is treated as incapable:
-    dropping a preference degrades the answer, a 400 removes it.
-    """
-    if getattr(spec, "reasoning", False):
-        return []
-    dropped = [p for p in _REASONING_PARAMS if p in forward_body]
-    for p in dropped:
-        forward_body.pop(p)
-    return dropped
-
-
-# ── prompt caching ────────────────────────────────────────────────────────────
-# The single largest cost lever this router has, and for a long time the one it
-# wasn't pulling. Measured from the live usage log: 92% of lifetime spend was one
-# five-minute coding session - 52 requests, median 69,571 prompt tokens each,
-# every one of them re-sending the same growing prefix, `cached_tokens: 0`
-# throughout. Routing had nothing left to give there (the pick was already Haiku,
-# the cheapest Claude), so the money was never in *which* model answered. It was
-# in being billed full price for the same 60k tokens 52 times.
-#
-# Anthropic caches only what you mark; OpenRouter passes `cache_control` through
-# to it. A client that sets its own breakpoints loses them to the Anthropic→OpenAI
-# translation layer in front of the router (LiteLLM strips every one), so by the
-# time a body arrives here the intent is gone and no client can restore it. The
-# router is the last place that can.
-
-# Minimum prompt Anthropic will cache at all: 1024 tokens on Sonnet/Opus, 2048 on
-# Haiku. Below it a breakpoint is ignored rather than an error, so this guard is
-# about not writing pointless markers - and it takes the larger number because
-# cheapest-qualified-wins routes to Haiku often.
-_CACHE_MIN_TOKENS = 2048
-
-
-def _supports_cache_control(routed_model: str) -> bool:
-    """Whether an explicit cache breakpoint does anything for this model.
-
-    Claude is the family that *requires* one: OpenAI, Grok and DeepSeek cache long
-    prefixes automatically on OpenRouter, and Ollama has no prompt cache to mark.
-    So the set of models a breakpoint helps is exactly the Claude family - which
-    its id names precisely.
-
-    OpenRouter only. Bedrock also serves Claude and also has prompt caching, but
-    AWS's OpenAI-compatible Chat Completions docs never mention `cache_control`
-    or `cachePoint` - those only appear under the native Converse API
-    (`cachePoint`, a standalone content block) and the native Anthropic
-    Messages/InvokeModel API (`cache_control`, inside a content block). Nothing
-    suggests the OpenAI-shaped body this proxy sends passes it through, so this
-    stays Bedrock-excluded - the same call as `structured_outputs` in sync.py,
-    where the safe direction is to not claim a capability rather than to trust
-    one. Not live-tested against a real Bedrock account (only doc research);
-    revisit if that ever becomes possible.
-
-    ponytail: an id substring, not a stored capability. The honest signal is
-    OpenRouter's per-model `pricing.input_cache_read`, which sync doesn't keep -
-    add a column when a second family needs explicit breakpoints.
-    """
-    m = routed_model.lower()
-    return m.startswith("openrouter/") and "claude" in m
-
-
-def _cache_marked(msg: dict) -> dict | None:
-    """`msg` with a cache breakpoint on its last content block, or None if it has
-    no content to hang one on (an assistant turn that is nothing but tool_calls).
-
-    Copies rather than mutating: these dicts come straight from the request body
-    and are shared with it.
-    """
-    content = msg.get("content")
-    if isinstance(content, str):
-        if not content.strip():
-            return None
-        return {**msg, "content": [{
-            "type": "text", "text": content,
-            "cache_control": {"type": "ephemeral"},
-        }]}
-    if isinstance(content, list):
-        for i in range(len(content) - 1, -1, -1):
-            block = content[i]
-            if isinstance(block, dict) and block.get("type"):
-                blocks = list(content)
-                blocks[i] = {**block, "cache_control": {"type": "ephemeral"}}
-                return {**msg, "content": blocks}
-    return None
-
-
-def _inject_cache_breakpoints(
-    forward_body: dict, routed_model: str, est_tokens: int, *, loops: bool = False
-) -> int:
-    """Mark this request's stable prefix as cacheable. Returns breakpoints set.
-
-    Two of them, which is the standard shape for a growing conversation:
-
-    1. **End of the system block.** Anthropic's cache prefix is ordered
-       tools → system → messages, so a breakpoint here also covers the tool
-       definitions - which is where the tokens actually are. (Measured on a real
-       Claude Code request: 146,296 of 153,507 bytes were tool schemas, ~40k
-       tokens, against ~1.9k tokens of conversation.) That matters because a
-       breakpoint on `tools` itself isn't expressible in the OpenAI wire shape,
-       and this makes one unnecessary.
-    2. **End of the history.** Rolling: what this turn writes, the next turn
-       reads, since each turn's prefix contains the last one's.
-
-    Three guards, each of which is a way injecting could *cost* money or break:
-
-    - Second turn onward only. A cache write is billed at 1.25×, a read at 0.10×,
-      so a marker nobody comes back to read is a 25% surcharge. An assistant turn
-      in the history is proof the client re-sends its prefix, which is the thing
-      that makes a write pay for itself. `loops=True` is the same proof arrived at
-      differently: agent mode re-sends the whole prefix on every round of its tool
-      loop, so even a first turn is guaranteed to read back what it writes - and
-      that loop is precisely the traffic shape the burst was made of.
-    - Above `_CACHE_MIN_TOKENS`, below which Anthropic ignores the marker anyway.
-      `est_tokens` counts messages only, so tools are excluded and the estimate
-      errs low - the guard is conservative in the harmless direction.
-    - Never over a caller that set its own breakpoints. It knows its prefix better
-      than this heuristic does; the only reason to guess is that its intent
-      usually doesn't survive translation.
-    """
-    if not _settings.get_bool("prompt_caching"):
-        return 0
-    if not _supports_cache_control(routed_model) or est_tokens < _CACHE_MIN_TOKENS:
-        return 0
-    msgs = list(forward_body.get("messages") or [])
-    if not loops and not any(m.get("role") == "assistant" for m in msgs):
-        return 0
-    if any(
-        isinstance(b, dict) and "cache_control" in b
-        for m in msgs
-        for b in (m.get("content") if isinstance(m.get("content"), list) else [])
-    ):
-        return 0
-
-    marked: set[int] = set()
-    system_i = max(
-        (i for i, m in enumerate(msgs) if m.get("role") == "system"), default=-1
-    )
-    if system_i >= 0:
-        stamped = _cache_marked(msgs[system_i])
-        if stamped is not None:
-            msgs[system_i] = stamped
-            marked.add(system_i)
-    # Backwards, because the final message can be an assistant turn carrying only
-    # tool_calls - nothing to mark, but the turn before it will have content.
-    for i in range(len(msgs) - 1, -1, -1):
-        if i in marked:
-            break
-        stamped = _cache_marked(msgs[i])
-        if stamped is not None:
-            msgs[i] = stamped
-            marked.add(i)
-            break
-
-    if marked:
-        forward_body["messages"] = msgs
-    return len(marked)
+    return [
+        {
+            "id": "web",
+            "max_results": max(1, _settings.get_int("web_search_max_results")),
+        }
+    ]
 
 
 # Seconds of silence in an SSE stream before we emit a keepalive comment. A
@@ -527,6 +330,7 @@ async def _with_heartbeat(
 
 
 # ── helpers ───────────────────────────────────────────────────────────────────
+
 
 def _estimate_tokens(text: str) -> int:
     """Rough token count from character length (~4 chars/token). Used as a
@@ -643,7 +447,8 @@ class _StreamUsageScanner:
         """The reassembled calls, in index order and in the shape a non-streamed
         response would have used, so both paths capture the same thing."""
         return [
-            {"function": self._calls[i]} for i in sorted(self._calls)
+            {"function": self._calls[i]}
+            for i in sorted(self._calls)
             if self._calls[i]["name"]
         ]
 
@@ -653,12 +458,12 @@ class _StreamUsageScanner:
         completion tokens from accumulated delta content."""
         if self.usage is not None:
             return self.usage, False
-        prompt_tokens = sum(
-            len(str(m.get("content", ""))) // 4 for m in messages
-        )
+        prompt_tokens = sum(len(str(m.get("content", ""))) // 4 for m in messages)
         return (
-            {"prompt_tokens": prompt_tokens,
-             "completion_tokens": max(0, self._content_len // 4)},
+            {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": max(0, self._content_len // 4),
+            },
             True,
         )
 
@@ -679,7 +484,8 @@ def _message_text(msg: dict) -> str:
         return content
     if isinstance(content, list):
         return " ".join(
-            part.get("text", "") for part in content
+            part.get("text", "")
+            for part in content
             if isinstance(part, dict) and part.get("type") == "text"
         )
     return ""
@@ -754,14 +560,21 @@ def _classify_text(messages: list[dict]) -> str:
     if not earlier:
         return last
     earlier.reverse()
-    return (f"{_CLASSIFY_CONTEXT_HEADING}\n" + "\n\n".join(earlier)
-            + f"\n\n{_CLASSIFY_REQUEST_HEADING}\n{last}")
+    return (
+        f"{_CLASSIFY_CONTEXT_HEADING}\n"
+        + "\n\n".join(earlier)
+        + f"\n\n{_CLASSIFY_REQUEST_HEADING}\n{last}"
+    )
 
 
 def _ollama_base(cr) -> str:
     """OpenAI-compatible base URL for the stored ollama provider (or default)."""
     base_url = next(
-        (p.base_url.rstrip("/") for p in cr.all_providers() if p.kind == "ollama" and p.base_url),
+        (
+            p.base_url.rstrip("/")
+            for p in cr.all_providers()
+            if p.kind == "ollama" and p.base_url
+        ),
         "http://localhost:11434",
     )
     return f"{base_url}/v1"
@@ -785,28 +598,21 @@ def _classifier_targets(cr) -> list[ClassifierTarget]:
     targets: list[ClassifierTarget] = []
     local = classifier_model()
     if local:
-        targets.append(ClassifierTarget(model=local, base_url=_ollama_base(cr), label="llm"))
+        targets.append(
+            ClassifierTarget(model=local, base_url=_ollama_base(cr), label="llm")
+        )
     fallback = classifier_fallback_model()
     or_key = _openrouter_key(cr)
     if fallback and or_key:
         targets.append(
             ClassifierTarget(
-                model=fallback, base_url=_OPENROUTER_BASE, api_key=or_key, label="llm-free"
+                model=fallback,
+                base_url=_OPENROUTER_BASE,
+                api_key=or_key,
+                label="llm-free",
             )
         )
     return targets
-
-
-def _header_safe(text: str, limit: int = 400) -> str:
-    """Make a human string safe to put in an HTTP header value.
-
-    Header values must be latin-1 encodable and single-line, and a non-encodable
-    character raises inside the response layer - which would turn an explanatory
-    header into a 500. Field labels are ASCII today, so this is a guard against
-    a future label (or a model-supplied string) rather than a live problem.
-    """
-    collapsed = " ".join(text.split())
-    return collapsed.encode("ascii", "replace").decode("ascii")[:limit]
 
 
 def _refine_target(cr) -> ClassifierTarget | None:
@@ -852,32 +658,70 @@ def _bedrock_base(cr) -> tuple[str, str] | None:
     for p in cr.all_providers():
         if p.kind == "bedrock" and p.api_key:
             region = p.base_url.strip() or "us-east-1"
-            return f"https://bedrock-runtime.{region}.amazonaws.com/openai/v1", p.api_key
+            return (
+                f"https://bedrock-runtime.{region}.amazonaws.com/openai/v1",
+                p.api_key,
+            )
     return None
+
+
+def _circuit_policy():
+    from smart_ai_router.circuit_breaker import DEFAULTS
+
+    return {
+        name: (
+            max(1, _settings.get_int(f"circuit_{name}_failures")),
+            max(1, _settings.get_int(f"circuit_{name}_recovery_seconds")),
+        )
+        for name in DEFAULTS
+    }
+
+
+@proxy_router.get("/api/provider-circuits")
+async def provider_circuit_status(request: Request):
+    # Explicitly restricted even if the surrounding app's API policy changes.
+    if getattr(request.state, "user", "") != "admin":
+        raise HTTPException(403, "Admin access required")
+    cr = request.app.state.capability_router
+    return {
+        "enabled": _settings.get_bool("provider_circuit_enabled"),
+        "scope": "process",
+        "providers": cr.provider_circuits.snapshot(_circuit_policy()),
+    }
 
 
 def _resolve_provider(model_value: str, cr) -> tuple[str, str, str]:
     """Return (base_url, api_key, real_model_id)."""
     if model_value.startswith("bedrock/"):
-        real_model = model_value[len("bedrock/"):]
+        real_model = model_value[len("bedrock/") :]
         bedrock = _bedrock_base(cr)
         if not bedrock:
-            raise HTTPException(status_code=422, detail="No bedrock provider configured")
+            raise HTTPException(
+                status_code=422, detail="No bedrock provider configured"
+            )
         base_url, api_key = bedrock
         return base_url, api_key, real_model
 
     if model_value.startswith("openrouter/"):
-        real_model = model_value[len("openrouter/"):]
+        real_model = model_value[len("openrouter/") :]
         api_key = next(
-            (p.api_key for p in cr.all_providers() if p.kind == "openrouter" and p.api_key),
+            (
+                p.api_key
+                for p in cr.all_providers()
+                if p.kind == "openrouter" and p.api_key
+            ),
             "",
         )
         return _OPENROUTER_BASE, api_key, real_model
 
     if model_value.startswith("ollama/"):
-        real_model = model_value[len("ollama/"):]
+        real_model = model_value[len("ollama/") :]
         base_url = next(
-            (p.base_url.rstrip("/") for p in cr.all_providers() if p.kind == "ollama" and p.base_url),
+            (
+                p.base_url.rstrip("/")
+                for p in cr.all_providers()
+                if p.kind == "ollama" and p.base_url
+            ),
             "http://localhost:11434",
         )
         return f"{base_url}/v1", "", real_model
@@ -888,7 +732,9 @@ def _resolve_provider(model_value: str, cr) -> tuple[str, str, str]:
         "",
     )
     if not api_key:
-        raise HTTPException(status_code=422, detail=f"Cannot resolve provider for model {model_value!r}")
+        raise HTTPException(
+            status_code=422, detail=f"Cannot resolve provider for model {model_value!r}"
+        )
     return _OPENROUTER_BASE, api_key, model_value
 
 
@@ -1009,15 +855,23 @@ def _leaks_tool_call(content: str) -> bool:
     return bool(content) and _LEAKED_CALL.search(content) is not None
 
 
-def _log_usage(cr, request: Request, *, routed_model: str, domain: str,
-               complexity: str, usage: dict | None, status: int,
-               tokens_estimated: bool = False,
-               profile: PromptProfile | None = None,
-               classifier: str = "",
-               started: float = 0.0,
-               tools_offered: bool = False,
-               tool_calls: list | None = None,
-               content: str = "") -> None:
+def _log_usage(
+    cr,
+    request: Request,
+    *,
+    routed_model: str,
+    domain: str,
+    complexity: str,
+    usage: dict | None,
+    status: int,
+    tokens_estimated: bool = False,
+    profile: PromptProfile | None = None,
+    classifier: str = "",
+    started: float = 0.0,
+    tools_offered: bool = False,
+    tool_calls: list | None = None,
+    content: str = "",
+) -> None:
     """Attribute a proxied request to its user in the usage log (best-effort).
 
     Never raises - usage accounting must not break a request that already
@@ -1044,16 +898,27 @@ def _log_usage(cr, request: Request, *, routed_model: str, domain: str,
 
     `tools_offered` / `tool_calls` are the sample behind observed_tool_health. A
     stall is a turn that was handed tools and came back with neither a tool call nor
-    a substantive reply - not merely one that answered in prose, which is correct
-    behavior when tools are available but the prompt was a question.
+    nonempty text. Optional tools do not require another call; text length and
+    token counts cannot establish semantic task completion. Recognized leaked
+    tool-call text remains unexecutable and is still a stall.
     """
     if getattr(request.state, "responses_defer_usage", False) and status < 400:
         # The protocol adapter must validate output before accounting it as success.
         request.state.responses_usage = partial(
-            _log_usage, cr, request, routed_model=routed_model, domain=domain,
-            complexity=complexity, usage=usage, tokens_estimated=tokens_estimated,
-            profile=profile, classifier=classifier, started=started,
-            tools_offered=tools_offered, tool_calls=tool_calls, content=content,
+            _log_usage,
+            cr,
+            request,
+            routed_model=routed_model,
+            domain=domain,
+            complexity=complexity,
+            usage=usage,
+            tokens_estimated=tokens_estimated,
+            profile=profile,
+            classifier=classifier,
+            started=started,
+            tools_offered=tools_offered,
+            tool_calls=tool_calls,
+            content=content,
         )
         return
     user = getattr(request.state, "user", "") or ""
@@ -1067,18 +932,26 @@ def _log_usage(cr, request: Request, *, routed_model: str, domain: str,
     cost_usd = 0.0
     try:
         if prompt_tokens or completion_tokens:
-            cost_usd = cr.cost_for(
-                routed_model, _billable_prompt(prompt_tokens, cached_tokens),
-                completion_tokens,
-            ) or 0.0
-    except Exception:  # noqa: BLE001 - pricing lookup must not break logging
+            cost_usd = (
+                cr.cost_for(
+                    routed_model,
+                    _billable_prompt(prompt_tokens, cached_tokens),
+                    completion_tokens,
+                )
+                or 0.0
+            )
+    except Exception:  # noqa: BLE001 — pricing lookup must not break logging
         cost_usd = 0.0
     if cached_tokens:
         # The only visible proof that caching is working, since the count itself
         # isn't persisted (that would be a column and a migration; the corrected
         # cost is what the Usage page actually sums).
-        print(f"[proxy] cache hit: {cached_tokens} of {prompt_tokens} prompt "
-              f"tokens read at 10% on {routed_model}", file=sys.stderr, flush=True)
+        print(
+            f"[proxy] cache hit: {cached_tokens} of {prompt_tokens} prompt "
+            f"tokens read at 10% on {routed_model}",
+            file=sys.stderr,
+            flush=True,
+        )
     if tools_offered and not tool_calls and _leaks_tool_call(content):
         # Proof, not a statistic: it just wrote a call the client cannot run. Say
         # so now rather than waiting for the health average to sink - and keep the
@@ -1088,41 +961,50 @@ def _log_usage(cr, request: Request, *, routed_model: str, domain: str,
         except Exception:  # noqa: BLE001 - best-effort
             pass
     try:
-        cr.record_usage(UsageRecord(
-            user=user, key_prefix=key_prefix, routed_model=routed_model,
-            requested_model=getattr(request.state, "requested_model", ""),
-            escalated=getattr(request.state, "usage_escalated", False),
-            domain=domain, complexity=complexity,
-            modality=getattr(request.state, "usage_modality", "text"),
-            prompt_tokens=prompt_tokens, completion_tokens=completion_tokens,
-            cost_usd=cost_usd, status=status,
-            tokens_estimated=tokens_estimated,
-            profile=profile.to_dict() if profile is not None else None,
-            classifier=classifier,
-            latency_ms=int((time.monotonic() - started) * 1000) if started else 0,
-            tools_offered=tools_offered,
-            tool_stalled=tools_offered and not tool_calls and (
-                completion_tokens <= max(0, _settings.get_int("tool_stall_max_tokens"))
-                or _leaks_tool_call(content)
-            ),
-        ))
-    except Exception:  # noqa: BLE001 - logging is best-effort
+        cr.record_usage(
+            UsageRecord(
+                user=user,
+                key_prefix=key_prefix,
+                routed_model=routed_model,
+                requested_model=getattr(request.state, "requested_model", ""),
+                escalated=getattr(request.state, "usage_escalated", False),
+                domain=domain,
+                complexity=complexity,
+                modality=getattr(request.state, "usage_modality", "text"),
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                cost_usd=cost_usd,
+                status=status,
+                tokens_estimated=tokens_estimated,
+                profile=profile.to_dict() if profile is not None else None,
+                classifier=classifier,
+                latency_ms=int((time.monotonic() - started) * 1000) if started else 0,
+                tools_offered=tools_offered,
+                tool_stalled=tools_offered
+                and not tool_calls
+                and (not content.strip() or _leaks_tool_call(content)),
+            )
+        )
+    except Exception:  # noqa: BLE001 — logging is best-effort
         pass
 
 
 def _headers(api_key: str) -> dict[str, str]:
-    h = {"Content-Type": "application/json",
-         # Ask the upstream not to compress: the streaming path forwards raw
-         # socket bytes verbatim (aiter_raw) for immediate token delivery, and
-         # raw bytes must be uncompressed or the browser would see garbage.
-         "Accept-Encoding": "identity",
-         "HTTP-Referer": "https://github.com/smart-ai-router/smart-ai-router"}
+    h = {
+        "Content-Type": "application/json",
+        # Ask the upstream not to compress: the streaming path forwards raw
+        # socket bytes verbatim (aiter_raw) for immediate token delivery, and
+        # raw bytes must be uncompressed or the browser would see garbage.
+        "Accept-Encoding": "identity",
+        "HTTP-Referer": "https://github.com/smart-ai-router/smart-ai-router",
+    }
     if api_key:
         h["Authorization"] = f"Bearer {api_key}"
     return h
 
 
 # ── endpoints ─────────────────────────────────────────────────────────────────
+
 
 @proxy_router.get("/v1/models")
 def list_models(request: Request):
@@ -1138,17 +1020,19 @@ def list_models(request: Request):
     surfaces its vendors without a deploy. /api/models still serves the real
     catalog, with the capability flags and prices this shape has nowhere to put.
     """
-    vendors = sorted({
-        v for s in request.app.state.capability_router.all_models()
-        for v in _vendor_tokens(s)
-    })
+    vendors = sorted(
+        {
+            v
+            for s in request.app.state.capability_router.all_models()
+            for v in _vendor_tokens(s)
+        }
+    )
     return {
         "object": "list",
         "data": [
             # created: a constant. OpenAI's typed clients require the field, and
-            # a real timestamp would be invented - the modes ship with the code.
-            {"id": name, "object": "model", "created": 0,
-             "owned_by": "smart-ai-router"}
+            # a real timestamp would be invented — the modes ship with the code.
+            {"id": name, "object": "model", "created": 0, "owned_by": "smart-ai-router"}
             for name in ["smart-auto", _ORCHESTRATOR_MARKERS[0]]
             + [f"smart-{v}" for v in vendors]
         ],
@@ -1219,7 +1103,9 @@ def _enrich_with_gbrain_context(
         return enriched
 
     except Exception as e:
-        print(f"[proxy] gbrain context retrieval failed: {e}", file=sys.stderr, flush=True)
+        print(
+            f"[proxy] gbrain context retrieval failed: {e}", file=sys.stderr, flush=True
+        )
         return messages  # Return unchanged on any error
 
 
@@ -1268,7 +1154,9 @@ async def chat_completions(request: Request):
     body: dict[str, Any] = await request.json()
     memory_mode = request.headers.get("X-Smart-Router-Memory", "on").strip().lower()
     if memory_mode not in {"on", "off"}:
-        raise HTTPException(status_code=400, detail="X-Smart-Router-Memory must be on or off")
+        raise HTTPException(
+            status_code=400, detail="X-Smart-Router-Memory must be on or off"
+        )
     use_memory = memory_mode == "on"
     cr = request.app.state.capability_router
 
@@ -1278,6 +1166,19 @@ async def chat_completions(request: Request):
     request.state.requested_model = requested_model
     is_orchestrator = any(m in requested_model for m in _ORCHESTRATOR_MARKERS)
     pool_pin = "" if is_orchestrator else _pool_pin(requested_model)
+
+    routing_shadow = _settings.get_bool("routing_shadow")
+    shadow = False
+    if _settings.get_bool("operations_routing_shadow"):
+        try:
+            shadow = ops_shadow.matches(
+                body,
+                authenticated=bool(getattr(request.state, "user", ""))
+                and not getattr(request.state, "is_anon", False),
+                memory_off=not use_memory,
+            )
+        except (ValueError, TypeError, RecursionError):
+            pass
 
     # Agent mode: the client asks the assistant to use the filesystem tools
     # (read/write/bash over its per-user workspace). Signaled by a non-standard
@@ -1312,6 +1213,7 @@ async def chat_completions(request: Request):
     # What routes is the conversation's demand, not this turn's word count - see
     # _classify_text. GBrain keeps reading `prompt_text`, since retrieval and
     # save-back are about the question the user actually asked.
+    classification_started = time.monotonic() if routing_shadow or shadow else None
     classify_text = _classify_text(messages)
     # A bare "continue"/"ok" re-uses the profile that routed the previous turn of
     # this conversation instead of paying for triage again - see profile_cache.py.
@@ -1319,9 +1221,11 @@ async def chat_completions(request: Request):
     cache_client_tools = bool(body.get("tools"))
     cache_has_image = contains_image(messages)
     cached = (
-        _profile_cache.lookup(user, messages, client_tools=cache_client_tools,
-                              has_image=cache_has_image)
-        if use_profile_cache and prompt_text else None
+        _profile_cache.lookup(
+            user, messages, client_tools=cache_client_tools, has_image=cache_has_image
+        )
+        if use_profile_cache and prompt_text
+        else None
     )
     if not prompt_text:
         profile = PromptProfile(domains=(DomainNeed("general_knowledge", "surface"),))
@@ -1342,9 +1246,11 @@ async def chat_completions(request: Request):
                 # pass fires on a small minority of prompts. See
                 # classify_profile_two_speed().
                 lambda: _refine_target(cr),
+                budget_seconds=_settings.get_int("classifier_budget_ms") / 1000,
             )
         _overhead.record(
-            cr, overhead_calls,
+            cr,
+            overhead_calls,
             user=getattr(request.state, "user", "") or "",
             key_prefix=getattr(request.state, "key_prefix", "") or "",
         )
@@ -1354,12 +1260,27 @@ async def chat_completions(request: Request):
             profile = classify_profile(classify_text)
             classifier_used = "keyword"
 
+    classification_ms = (
+        round((time.monotonic() - classification_started) * 1000)
+        if classification_started is not None
+        else 0
+    )
     # Remember LLM-produced profiles (fresh or reused) for the next turn. Keyword
     # and default profiles are not cached, so a transient classifier outage
     # doesn't pin the rest of the conversation to the fallback's cruder profile.
-    if use_profile_cache and prompt_text and classifier_used not in ("keyword", "default"):
-        _profile_cache.store(user, messages, profile, classifier_used,
-                             client_tools=cache_client_tools, has_image=cache_has_image)
+    if (
+        use_profile_cache
+        and prompt_text
+        and classifier_used not in ("keyword", "default")
+    ):
+        _profile_cache.store(
+            user,
+            messages,
+            profile,
+            classifier_used,
+            client_tools=cache_client_tools,
+            has_image=cache_has_image,
+        )
 
     # Legacy labels for the usage log, the X- headers, and the dashboard. Always
     # derived from the profile that actually routed, so the two can't disagree.
@@ -1384,9 +1305,9 @@ async def chat_completions(request: Request):
         raise HTTPException(
             status_code=422,
             detail="This request includes an image, but no image-capable "
-                   "(vision) model is available for your key. Register a "
-                   "vision-capable model (via ollama or openrouter) or remove "
-                   "the image.",
+            "(vision) model is available for your key. Register a "
+            "vision-capable model (via ollama or openrouter) or remove "
+            "the image.",
         )
 
     # Resolve the tri-state agent flag into a concrete decision.
@@ -1431,8 +1352,8 @@ async def chat_completions(request: Request):
             detail=(
                 "Agent (filesystem) mode is not available for anonymous use. "
                 "Sign in with an API key to use it."
-                if is_anon else
-                "Agent (filesystem) mode is not available on a self-serve account. "
+                if is_anon
+                else "Agent (filesystem) mode is not available on a self-serve account. "
                 "It needs an API key issued by this deployment's operator."
             ),
         )
@@ -1440,14 +1361,14 @@ async def chat_completions(request: Request):
     tools_available = cr.capabilities(scope=scope).tools
     agent_auto = isinstance(agent_flag, str) and agent_flag.lower() == "auto"
     if is_anon or is_self_serve:
-        agent_mode = False          # settled above; auto must not re-enable it
+        agent_mode = False  # settled above; auto must not re-enable it
     elif agent_flag is True:
         if not tools_available:
             raise HTTPException(
                 status_code=422,
                 detail="Agent (filesystem) mode needs a tool-capable model, but "
-                       "none is available for your key. Register a model that "
-                       "supports function calling (via ollama or openrouter).",
+                "none is available for your key. Register a model that "
+                "supports function calling (via ollama or openrouter).",
             )
         agent_mode = True
     elif agent_auto:
@@ -1455,14 +1376,20 @@ async def chat_completions(request: Request):
         agent_mode = (
             not client_brought_tools
             and tools_available
-            and (is_actionable(prompt_text) or (user == "admin" and _audio_followup(messages, prompt_text)))
+            and (
+                is_actionable(prompt_text)
+                or (user == "admin" and _audio_followup(messages, prompt_text))
+            )
         )
     else:
         agent_mode = False
 
     if agent_auto and agent_mode:
-        print(f"[proxy] agent auto-detected for actionable prompt",
-              file=sys.stderr, flush=True)
+        print(
+            f"[proxy] agent auto-detected for actionable prompt",
+            file=sys.stderr,
+            flush=True,
+        )
 
     # 2. Route
     needs_tools = bool(body.get("tools")) or agent_mode
@@ -1495,8 +1422,8 @@ async def chat_completions(request: Request):
             raise HTTPException(
                 status_code=422,
                 detail=f"No model in the catalog matches '{pool_pin}'. Use "
-                       "smart-auto for every vendor, or see /v1/models for the "
-                       "names this deployment can pin.",
+                "smart-auto for every vendor, or see /v1/models for the "
+                "names this deployment can pin.",
             )
     else:
         candidates = None
@@ -1504,13 +1431,15 @@ async def chat_completions(request: Request):
     # A scoped key that can reach none of the pool cannot use it. Checked against
     # the pool rather than after the pick, so the error names the real cause
     # instead of surfacing as a generic "no eligible model".
-    if candidates is not None and scope is not None and not any(
-        scope.permits(s) for s in candidates
+    if (
+        candidates is not None
+        and scope is not None
+        and not any(scope.permits(s) for s in candidates)
     ):
         raise HTTPException(
             status_code=403,
             detail="Your key's scope does not permit any model in the "
-                   f"'{requested_model}' pool.",
+            f"'{requested_model}' pool.",
         )
 
     route_kw = dict(
@@ -1528,22 +1457,73 @@ async def chat_completions(request: Request):
     # eligible (RuntimeError) or doesn't clear the bar (`qualified` false) loses
     # the turn to the normal pool instead of degrading it.
     canary = _canary_spec(cr) if is_orchestrator else None
-    decision = None
-    if canary is not None:
-        try:
-            attempt = cr.select_from([canary], profile, **route_kw)
-        except RuntimeError:
-            attempt = None
-        if attempt is not None and attempt.qualified:
-            decision = attempt
+
+    def _pick_canary(routing_profile: PromptProfile):
+        if canary is not None:
+            try:
+                attempt = cr.select_from([canary], routing_profile, **route_kw)
+            except RuntimeError:
+                return None
+            if attempt.qualified:
+                return attempt
+        return None
+
+    decision = _pick_canary(profile)
+
+    from smart_ai_router.circuit_breaker import (
+        CircuitClient,
+        CircuitUnavailable,
+        provider_for,
+    )
+
+    circuits_enabled = _settings.get_bool("provider_circuit_enabled")
+    circuit_policy = _circuit_policy()
+
+    def circuit_exclusions():
+        return (
+            {
+                spec.value
+                for spec in cr.all_models()
+                if cr.provider_circuits.blocked(
+                    provider_for(spec.value),
+                    circuit_policy[provider_for(spec.value)][1],
+                )
+            }
+            if circuits_enabled
+            else set()
+        )
+
+    if decision is not None and decision.model in circuit_exclusions():
+        decision = None
+
+    def dispatch_client(client):
+        upstream = (
+            CircuitClient(
+                client,
+                cr.provider_circuits,
+                lambda: provider_for(routed_model),
+                circuit_policy,
+            )
+            if circuits_enabled
+            else client
+        )
+        trace = getattr(request.state, "request_trace", None)
+        return TracedUpstream(upstream, trace, routed_model) if trace else upstream
 
     canary_used = decision is not None
 
-    def _pick(exclude: set[str]):
-        kw = {**route_kw, "exclude": exclude or None}
+    def _pick(
+        exclude: set[str],
+        *,
+        apply_circuits: bool = True,
+        routing_profile: PromptProfile = profile,
+    ):
+        blocked = circuit_exclusions() if apply_circuits else set()
+        kw = {**route_kw, "exclude": (exclude | blocked) or None}
         return (
-            cr.select(profile, **kw) if candidates is None
-            else cr.select_from(candidates, profile, **kw)
+            cr.select(routing_profile, **kw)
+            if candidates is None
+            else cr.select_from(candidates, routing_profile, **kw)
         )
 
     # Models that have been failing lately sit out, so a broken one costs a single
@@ -1552,18 +1532,127 @@ async def chat_completions(request: Request):
     cooling = cr.cooling_models(
         window_s=_settings.get_int("failure_cooldown_minutes") * 60, min_failures=2
     )
+
+    def _pick_available(routing_profile: PromptProfile):
+        try:
+            return _pick(cooling, routing_profile=routing_profile), cooling
+        except RuntimeError:
+            if not cooling:
+                raise
+            return _pick(set(), routing_profile=routing_profile), set()
+
+    shadow_kind = (
+        "orchestrator"
+        if is_orchestrator
+        else "pinned_pool"
+        if pool_pin
+        else "open_pool"
+    )
     try:
         if decision is None:
-            try:
-                decision = _pick(cooling)
-            except RuntimeError:
-                if not cooling:
-                    raise
-                decision = _pick(set())
+            decision, _ = _pick_available(profile)
     except RuntimeError as exc:
-        raise HTTPException(status_code=422, detail=str(exc))
+        # Diagnose with the same pool/scope/capabilities but no circuit filter.
+        # This is selection only: never dispatch to the blocked provider. An
+        # unrelated outage must not make an invalid constrained request retryable.
+        status = 422
+        if circuits_enabled:
+            try:
+                _pick(set(), apply_circuits=False)
+            except RuntimeError:
+                pass
+            else:
+                status = 503
+        if routing_shadow:
+            trace_event(
+                request,
+                "routing_shadow",
+                mode=shadow_kind,
+                classifier=classifier_used,
+                classification_ms=classification_ms,
+                outcome="live_selection_failed",
+            )
+        raise HTTPException(status_code=status, detail=str(exc))
     routed_model = decision.model
     request.state.routed_model = routed_model
+    trace_event(
+        request,
+        "model_selected",
+        model=routed_model,
+        classifier=classifier_used,
+        stream=stream,
+        agent=agent_mode,
+    )
+
+    if routing_shadow:
+        started = time.monotonic()
+        comparison = None
+        try:
+            # If the live request already used keywords (or the empty-prompt
+            # default), replaying the same selector would add no information.
+            if classifier_used in {"keyword", "default"}:
+                comparison = decision
+            else:
+                keyword_profile = classify_profile(classify_text)
+                comparison = _pick_canary(keyword_profile)
+                if comparison is None or comparison.model in circuit_exclusions():
+                    comparison, _ = _pick_available(keyword_profile)
+            outcome = "compared"
+        except RuntimeError:
+            comparison = None
+            outcome = "no_keyword_candidate"
+        except Exception:  # diagnostics must never affect the response
+            comparison = None
+            outcome = "comparison_failed"
+        trace_event(
+            request,
+            "routing_shadow",
+            mode=shadow_kind,
+            classifier=classifier_used,
+            classification_ms=classification_ms,
+            outcome=outcome,
+            actual_model=routed_model,
+            actual_qualified=decision.qualified,
+            keyword_model=comparison.model if comparison else None,
+            keyword_qualified=comparison.qualified if comparison else None,
+            comparison_ms=round((time.monotonic() - started) * 1000),
+        )
+
+    if shadow:
+        # Shadow never replaces decision, and dispatch/fallback use the usual profile.
+        try:
+            baseline, exclusions = _pick_available(ops_shadow.PROFILE)
+            kw = {**route_kw, "exclude": exclusions | circuit_exclusions()}
+            weighted = None
+            evidence = ops_shadow.ranked_evidence(
+                _settings.get_str("operations_shadow_evidence")
+            )
+            models = {spec.value: spec for spec in cr.all_models()} if evidence else {}
+            for model, score in evidence:
+                if model not in models:
+                    continue
+                try:
+                    pick = cr.select_from([models[model]], ops_shadow.PROFILE, **kw)
+                except RuntimeError:
+                    continue
+                if pick.qualified:
+                    weighted = (model, round(score, 4))
+                    break
+            trace_event(
+                request,
+                "operations_routing_shadow",
+                actual_model=routed_model,
+                classification_ms=classification_ms,
+                profile_model=baseline.model if baseline.qualified else None,
+                weighted_model=weighted[0] if weighted else None,
+                score=weighted[1] if weighted else None,
+            )
+        except Exception as exc:  # advisory only: never break the real request
+            trace_event(
+                request,
+                "operations_routing_shadow_unavailable",
+                error_kind=type(exc).__name__,
+            )
 
     # Worker path escalated to Claude - no cheaper model cleared the quality bar.
     # Claude is the most expensive tier, so surface a note to the user.
@@ -1589,8 +1678,11 @@ async def chat_completions(request: Request):
     # is billed for the rest of the session. Orchestrator mode is always such a
     # client. The response headers still report the truth either way, which is
     # where a program should be reading it from.
-    inject_note = escalated and not (is_orchestrator or bool(body.get("tools"))
-                                       or getattr(request.state, "responses_api", False))
+    inject_note = escalated and not (
+        is_orchestrator
+        or bool(body.get("tools"))
+        or getattr(request.state, "responses_api", False)
+    )
 
     # 3. Resolve provider
     base_url, api_key, real_model = _resolve_provider(routed_model, cr)
@@ -1601,11 +1693,14 @@ async def chat_completions(request: Request):
     mode = "orchestrator" if is_orchestrator else profile.describe()
     if pool_pin:
         mode = f"[pin:{pool_pin} {len(candidates)}] {mode}"
-    print(f"[proxy] {mode} ({classifier_used}) → {routed_model} (real: {real_model})"
-          f"{' [CANARY]' if canary_used else ''}"
-          f"{' [ESCALATED]' if claude_tier else ''}"
-          f"{' [UNDERQUALIFIED]' if underqualified else ''}",
-          file=sys.stderr, flush=True)
+    print(
+        f"[proxy] {mode} ({classifier_used}) → {routed_model} (real: {real_model})"
+        f"{' [CANARY]' if canary_used else ''}"
+        f"{' [ESCALATED]' if claude_tier else ''}"
+        f"{' [UNDERQUALIFIED]' if underqualified else ''}",
+        file=sys.stderr,
+        flush=True,
+    )
     print(f"[proxy] why: {decision.explain()}", file=sys.stderr, flush=True)
 
     forward_body = {**body, "model": real_model}
@@ -1614,9 +1709,12 @@ async def chat_completions(request: Request):
     # to reason about a param that isn't going to survive.
     dropped_params = _drop_unsupported(forward_body, routed_spec)
     if dropped_params:
-        print(f"[proxy] dropped for {routed_model}: {', '.join(dropped_params)}",
-              file=sys.stderr, flush=True)
-    # Tell the model what the chat page can render - but only when the caller *is*
+        print(
+            f"[proxy] dropped for {routed_model}: {', '.join(dropped_params)}",
+            file=sys.stderr,
+            flush=True,
+        )
+    # Tell the model what the chat page can render — but only when the caller *is*
     # the chat page, and only after classification, so the note never influences
     # the routing profile it isn't part of. Prepended rather than merged into an
     # existing system turn: the caller's own instructions stay verbatim, and a
@@ -1629,11 +1727,10 @@ async def chat_completions(request: Request):
         notes = [_todays_date_note()]
         if not forward_body.get("tools"):
             notes.append(_rich_output_preamble())
-        forward_body["messages"] = (
-            [{"role": "system", "content": n} for n in notes if n]
-            + list(forward_body.get("messages") or [])
-        )
-    
+        forward_body["messages"] = [
+            {"role": "system", "content": n} for n in notes if n
+        ] + list(forward_body.get("messages") or [])
+
     # Enrich with GBrain context (personal knowledge retrieval-augmented generation).
     # This injects relevant knowledge from the user's brain before routing to the LLM.
     # Best-effort; if retrieval fails, proceeds normally. Scoped to this caller's
@@ -1644,7 +1741,7 @@ async def chat_completions(request: Request):
         forward_body["messages"] = _enrich_with_gbrain_context(
             forward_body.get("messages") or [], prompt_text, source_id=gbrain_source
         )
-    
+
     # Search the web when the prompt turns on facts that move. Set on forward_body
     # before the agent branch reads it, so an agent round searches too.
     search_plugin = _web_search_plugin(profile, routed_model)
@@ -1718,42 +1815,23 @@ async def chat_completions(request: Request):
     # tool loop and would only put ordinary chat on disk. See capture.py.
     capture_lane = "orchestrator" if is_orchestrator else "worker"
     capture_this = bool(forward_body.get("tools")) and _capture.wanted(user)
-    routing_headers = {
-        "X-Smart-Router-Memory": memory_mode,
-        "X-Routed-Model": routed_model,
-        "X-Domain": domain,
-        "X-Complexity": complexity,
-        "X-Escalated": "true" if escalated else "false",
-        "X-Classifier": classifier_used,
-        "X-User": getattr(request.state, "user", "") or "",
-        "X-Prompt-Profile": _header_safe(profile.describe()),
-        # The ceiling this reply had to fit in. Reported so a truncated answer can
-        # say *what* cut it off: "the model was terse" and "the model was stopped
-        # at 1024 tokens" look identical on screen, and only one of them is
-        # something the reader can do anything about.
-        "X-Output-Limit": str(forward_body.get("max_tokens") or 0),
-        # Whether this answer was checked against the live web. Reported for every
-        # request, not just searched ones: "searched and found nothing newer" and
-        # "answered from 2024 training data" read identically on screen, and the
-        # reader's trust in a date-sensitive fact should differ between them.
-        "X-Web-Search": "true" if search_plugin else "false",
-        # Params the pick couldn't take, so a client can see why the knob it set
-        # did nothing. Silence here is the whole failure mode being fixed: the
-        # caller tuned a model it never learns the name of.
-        "X-Dropped-Params": ",".join(dropped_params),
-        # How many cache breakpoints this request was marked with. 0 is the
-        # common, correct answer (a local model, a first turn, a short prompt) -
-        # it's the *always* 0 that was the bug, and only a per-request number
-        # distinguishes those.
-        "X-Cache-Breakpoints": str(cache_breakpoints),
-    }
-    routing_headers["X-Routing-Why"] = _header_safe(decision.explain())
-    routing_headers["X-Qualified"] = "false" if underqualified else "true"
-    # Only present when it fired: a client comparing two runs shouldn't have to
-    # know the header exists to read "false" from it, and X-Routed-Model already
-    # names the model either way.
-    if canary_used:
-        routing_headers["X-Canary"] = "true"
+    routing_headers = build_routing_headers(
+        memory_mode=memory_mode,
+        routed_model=routed_model,
+        domain=domain,
+        complexity=complexity,
+        escalated=escalated,
+        classifier_used=classifier_used,
+        user=user,
+        profile=profile,
+        output_limit=forward_body.get("max_tokens") or 0,
+        search_plugin_present=bool(search_plugin),
+        dropped_params=dropped_params,
+        cache_breakpoints=cache_breakpoints,
+        routing_decision_explanation=decision.explain(),
+        underqualified=underqualified,
+        canary_used=canary_used,
+    )
 
     if underqualified:
         _ESCALATION_NOTE = (
@@ -1783,12 +1861,13 @@ async def chat_completions(request: Request):
 
     tried: set[str] = set()
 
-    def _fail_over(status: int, detail: str) -> bool:
-        """Record that the current pick failed, then re-point the request at the
+    def _fail_over(status: int, detail: str, *, attempted: bool = True) -> bool:
+        """Record an attempted model failure, then re-point the request at the
         next-best model. False when failover is exhausted or off, in which case
         the caller reports the failure instead.
 
-        Only valid before any reply bytes have gone out - after that the client
+        Local circuit rejections use attempted=False: no model failure or cooldown.
+        Only valid before any reply bytes have gone out — after that the client
         has half an answer and a different model can't finish it.
         """
         nonlocal routed_model, real_model, base_url, api_key, url, routed_spec
@@ -1801,17 +1880,28 @@ async def chat_completions(request: Request):
             except RuntimeError:
                 nxt = None
         try:
-            cr.record_model_failure(
-                failed, status=status, detail=detail, user=user,
-                failed_over_to=nxt.model if nxt else "",
-            )
-        except Exception:  # noqa: BLE001 - recording is best-effort
+            if attempted:
+                cr.record_model_failure(
+                    failed,
+                    status=status,
+                    detail=detail,
+                    user=user,
+                    failed_over_to=nxt.model if nxt else "",
+                )
+        except Exception:  # noqa: BLE001 — recording is best-effort
             pass
-        print(f"[proxy] {failed} failed ({status}): {detail[:300]!r}"
-              f"{' → failing over to ' + nxt.model if nxt else ' - no failover'}",
-              file=sys.stderr, flush=True)
+        trace_event(
+            request,
+            "upstream_fallback",
+            model=failed,
+            status=status,
+            next_model=nxt.model if nxt else None,
+            attempted=attempted,
+        )
         if nxt is None:
             return False
+        if circuits_enabled:
+            cr.provider_circuits.record_fallback(provider_for(failed))
         routed_model = nxt.model
         request.state.routed_model = routed_model
         request.state.usage_escalated = not nxt.qualified or (
@@ -1833,6 +1923,7 @@ async def chat_completions(request: Request):
     # activity + the final answer back as SSE. The loop reuses this same
     # provider/keys via a non-streaming call_model closure.
     if agent_mode:
+
         async def _stream_model(req_body: dict) -> AsyncIterator[dict]:
             """Stream one model round from the provider, yielding each
             choices[0].delta dict. The agent loop passes content through live
@@ -1848,15 +1939,20 @@ async def chat_completions(request: Request):
                     fwd["max_tokens"] = min(int(fwd["max_tokens"]), ceiling)
                 try:
                     async with httpx.AsyncClient(timeout=_timeout) as client:
-                        async with client.stream(
-                            "POST", url, headers=_headers(api_key), json=fwd,
+                        async with dispatch_client(client).stream(
+                            "POST",
+                            url,
+                            headers=_headers(api_key),
+                            json=fwd,
                         ) as resp:
                             if resp.status_code >= 400:
                                 err = await resp.aread()
                                 detail = err.decode(errors="replace")
                                 if _fail_over(resp.status_code, detail):
                                     continue
-                                raise RuntimeError(f"provider {resp.status_code}: {detail[:500]}")
+                                raise RuntimeError(
+                                    f"provider {resp.status_code}: {detail[:500]}"
+                                )
                             async for line in resp.aiter_lines():
                                 line = line.strip()
                                 if not line or not line.startswith("data:"):
@@ -1875,22 +1971,37 @@ async def chat_completions(request: Request):
                                         sent = True
                                         yield delta
                             return
+                except CircuitUnavailable as exc:
+                    if not sent and _fail_over(503, str(exc), attempted=False):
+                        continue
+                    raise HTTPException(status_code=503, detail=str(exc)) from exc
                 except httpx.RequestError as exc:
                     if not sent and _fail_over(502, str(exc) or type(exc).__name__):
                         continue
                     raise
 
-        _log_usage(cr, request, routed_model=routed_model, domain=domain,
-                   complexity=complexity, usage=None, status=200,
-                   profile=profile, classifier=classifier_used,
-                   started=dispatch_started)
+        _log_usage(
+            cr,
+            request,
+            routed_model=routed_model,
+            domain=domain,
+            complexity=complexity,
+            usage=None,
+            status=200,
+            profile=profile,
+            classifier=classifier_used,
+            started=dispatch_started,
+        )
 
         def _register_file(data: bytes, filename: str, mime: str) -> str:
             """Register an agent-created file in the Files API, owned by the
             caller, so it downloads from the chat and shows in the Files tab."""
             rec = cr.upload_file(
-                data, filename=filename, mime=mime,
-                purpose="assistants", user=user,
+                data,
+                filename=filename,
+                mime=mime,
+                purpose="assistants",
+                user=user,
             )
             return rec.id
 
@@ -1936,18 +2047,30 @@ async def chat_completions(request: Request):
             logged = False  # guard: log usage exactly once (drain or error)
             drained = False  # the reply arrived whole (see capture below)
 
-            def _record(status: int) -> None:
+            def _record(status: int, *, attempted: bool = True) -> None:
                 nonlocal logged
                 if logged:
                     return
                 logged = True
-                usage, estimated = scanner.resolve(messages)
+                usage, estimated = (
+                    scanner.resolve(messages)
+                    if attempted
+                    else (
+                        {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+                        False,
+                    )
+                )
                 _log_usage(
-                    cr, request,
-                    routed_model=routed_model, domain=domain,
-                    complexity=complexity, usage=usage,
-                    status=status, tokens_estimated=estimated,
-                    profile=profile, classifier=classifier_used,
+                    cr,
+                    request,
+                    routed_model=routed_model,
+                    domain=domain,
+                    complexity=complexity,
+                    usage=usage,
+                    status=status,
+                    tokens_estimated=estimated,
+                    profile=profile,
+                    classifier=classifier_used,
                     started=dispatch_started,
                     # Only a drained stream is a usable sample: a client that hung
                     # up mid-reply leaves a half-built tool call, which would read
@@ -1962,7 +2085,8 @@ async def chat_completions(request: Request):
                 # would read as malformed arguments when replayed.
                 if capture_this and drained:
                     _capture.record(
-                        lane=capture_lane, routed_model=routed_model,
+                        lane=capture_lane,
+                        routed_model=routed_model,
                         messages=forward_body.get("messages") or [],
                         tools=forward_body.get("tools"),
                         tool_calls=scanner.tool_calls(),
@@ -1981,8 +2105,9 @@ async def chat_completions(request: Request):
                 while True:
                     try:
                         async with httpx.AsyncClient(timeout=_timeout) as client:
-                            async with client.stream(
-                                "POST", url,
+                            async with dispatch_client(client).stream(
+                                "POST",
+                                url,
                                 headers=_headers(api_key),
                                 json=forward_body,
                             ) as resp:
@@ -1996,16 +2121,24 @@ async def chat_completions(request: Request):
                                         logged = False
                                         scanner = _StreamUsageScanner()
                                         continue
+                                    trace_event(
+                                        request, "stream_error", status=resp.status_code
+                                    )
                                     yield _sse_error(detail, resp.status_code)
                                     return
                                 # Prepend escalation note as a synthetic first delta chunk
                                 if inject_note:
                                     note_chunk = {
-                                        "choices": [{
-                                            "index": 0,
-                                            "delta": {"role": "assistant", "content": _ESCALATION_NOTE},
-                                            "finish_reason": None,
-                                        }],
+                                        "choices": [
+                                            {
+                                                "index": 0,
+                                                "delta": {
+                                                    "role": "assistant",
+                                                    "content": _ESCALATION_NOTE,
+                                                },
+                                                "finish_reason": None,
+                                            }
+                                        ],
                                     }
                                     yield f"data: {json.dumps(note_chunk)}\n\n".encode()
                                 # Forward each network chunk the instant it arrives.
@@ -2023,12 +2156,20 @@ async def chat_completions(request: Request):
                                 drained = True
                                 _record(resp.status_code)
                                 return
+                    except CircuitUnavailable as exc:
+                        if not sent and _fail_over(503, str(exc), attempted=False):
+                            continue
+                        _record(503, attempted=False)
+                        trace_event(request, "stream_error", status=503)
+                        yield _sse_error(str(exc), 503)
+                        return
                     except httpx.RequestError as exc:
                         _record(502)
                         if not sent and _fail_over(502, f"proxy upstream error: {exc}"):
                             logged = False
                             scanner = _StreamUsageScanner()
                             continue
+                        trace_event(request, "stream_error", status=502)
                         yield _sse_error(f"proxy upstream error: {exc}", 502)
                         return
             finally:
@@ -2048,15 +2189,21 @@ async def chat_completions(request: Request):
         while True:
             async with httpx.AsyncClient(timeout=_timeout) as client:
                 try:
-                    resp = await client.post(
+                    resp = await dispatch_client(client).post(
                         url,
                         headers=_headers(api_key),
                         json=forward_body,
                     )
+                except CircuitUnavailable as exc:
+                    if _fail_over(503, str(exc), attempted=False):
+                        continue
+                    raise HTTPException(status_code=503, detail=str(exc)) from exc
                 except httpx.RequestError as exc:
                     if _fail_over(502, f"Provider unreachable: {exc}"):
                         continue
-                    raise HTTPException(status_code=502, detail=f"Provider unreachable: {exc}")
+                    raise HTTPException(
+                        status_code=502, detail=f"Provider unreachable: {exc}"
+                    )
 
             if resp.status_code >= 400:
                 # The detail goes back to the caller, but the caller is often a
@@ -2079,11 +2226,15 @@ async def chat_completions(request: Request):
         if inject_note and msg:
             msg["content"] = _ESCALATION_NOTE + (msg.get("content") or "")
         _log_usage(
-            cr, request,
-            routed_model=routed_model, domain=domain, complexity=complexity,
+            cr,
+            request,
+            routed_model=routed_model,
+            domain=domain,
+            complexity=complexity,
             usage=data.get("usage") if isinstance(data, dict) else None,
             status=resp.status_code,
-            profile=profile, classifier=classifier_used,
+            profile=profile,
+            classifier=classifier_used,
             started=dispatch_started,
             tools_offered=bool(forward_body.get("tools")),
             tool_calls=msg.get("tool_calls") or [],
@@ -2092,7 +2243,8 @@ async def chat_completions(request: Request):
         if isinstance(data, dict):
             if capture_this:
                 _capture.record(
-                    lane=capture_lane, routed_model=routed_model,
+                    lane=capture_lane,
+                    routed_model=routed_model,
                     messages=forward_body.get("messages") or [],
                     tools=forward_body.get("tools"),
                     tool_calls=msg.get("tool_calls") or [],
