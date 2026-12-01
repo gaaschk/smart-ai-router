@@ -22,6 +22,7 @@ from smart_ai_router.scope import ModelScope
 from smart_ai_router.store.base import MatrixStore
 from smart_ai_router.store.sqlite_store import SqliteStore
 from smart_ai_router import router as _router
+from smart_ai_router import settings as _settings
 from smart_ai_router import pricing as _pricing
 from smart_ai_router.router import RouteDecision
 from smart_ai_router.sync import SyncResult, sync_from_providers
@@ -138,6 +139,11 @@ class CapabilityRouter:
             thresholds=self._thresholds,
             agent_mode=agent_mode,
             allow_explicit_only=allow_explicit_only,
+            performance=(
+                self._store.performance_summaries()
+                if _settings.get_bool("weighted_model_routing")
+                else None
+            ),
         )
 
     # ── Capabilities ───────────────────────────────────────────────────────────

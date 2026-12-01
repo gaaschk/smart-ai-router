@@ -372,6 +372,8 @@ class _StreamUsageScanner:
     def __init__(self) -> None:
         self._buf = ""
         self.usage: dict | None = None
+        self.completed = False
+        self.provider_error = False
         self._content_len = 0
         # Tool calls arrive as fragments - a name in one delta, arguments split
         # across the next several - keyed by index. Accumulated here because the
@@ -397,18 +399,24 @@ class _StreamUsageScanner:
             if not line.startswith("data:"):
                 continue
             payload = line[5:].strip()
-            if not payload or payload == "[DONE]":
+            if payload == "[DONE]":
+                self.completed = True
+                continue
+            if not payload:
                 continue
             try:
                 obj = json.loads(payload)
             except json.JSONDecodeError:
                 continue
             if isinstance(obj, dict):
+                self.provider_error |= bool(obj.get("error"))
                 u = obj.get("usage")
                 if isinstance(u, dict):
                     self.usage = u
                 for choice in obj.get("choices") or []:
                     if isinstance(choice, dict):
+                        self.completed |= choice.get("finish_reason") is not None
+                        self.provider_error |= choice.get("finish_reason") == "error"
                         delta = choice.get("delta") or {}
                         piece = delta.get("content")
                         if isinstance(piece, str):
@@ -869,6 +877,7 @@ def _log_usage(
     profile: PromptProfile | None = None,
     classifier: str = "",
     started: float = 0.0,
+    provider_attempt_ms: int = 0,
     tools_offered: bool = False,
     tool_calls: list | None = None,
     content: str = "",
@@ -917,6 +926,7 @@ def _log_usage(
             profile=profile,
             classifier=classifier,
             started=started,
+            provider_attempt_ms=provider_attempt_ms,
             tools_offered=tools_offered,
             tool_calls=tool_calls,
             content=content,
@@ -980,6 +990,7 @@ def _log_usage(
                 profile=profile.to_dict() if profile is not None else None,
                 classifier=classifier,
                 latency_ms=int((time.monotonic() - started) * 1000) if started else 0,
+                provider_attempt_ms=provider_attempt_ms if 200 <= status < 300 else 0,
                 tools_offered=tools_offered,
                 tool_stalled=tools_offered
                 and not tool_calls
@@ -2079,6 +2090,7 @@ async def chat_completions(request: Request):
             scanner = _StreamUsageScanner()
             logged = False  # guard: log usage exactly once (drain or error)
             drained = False  # the reply arrived whole (see capture below)
+            attempt_started = 0.0
 
             def _record(status: int, *, attempted: bool = True) -> None:
                 nonlocal logged
@@ -2105,6 +2117,11 @@ async def chat_completions(request: Request):
                     profile=profile,
                     classifier=classifier_used,
                     started=dispatch_started,
+                    provider_attempt_ms=(
+                        int((time.monotonic() - attempt_started) * 1000)
+                        if drained and scanner.completed and not scanner.provider_error
+                        else 0
+                    ),
                     # Only a drained stream is a usable sample: a client that hung
                     # up mid-reply leaves a half-built tool call, which would read
                     # as a stall the model never committed. Same reason capture
@@ -2136,6 +2153,7 @@ async def chat_completions(request: Request):
             sent = False  # a reply byte has gone out: too late to fail over
             try:
                 while True:
+                    attempt_started = time.monotonic()
                     try:
                         async with httpx.AsyncClient(timeout=_timeout) as client:
                             async with dispatch_client(client).stream(
@@ -2220,6 +2238,7 @@ async def chat_completions(request: Request):
         )
     else:
         while True:
+            attempt_started = time.monotonic()
             async with httpx.AsyncClient(timeout=_timeout) as client:
                 try:
                     resp = await dispatch_client(client).post(
@@ -2269,6 +2288,11 @@ async def chat_completions(request: Request):
             profile=profile,
             classifier=classifier_used,
             started=dispatch_started,
+            provider_attempt_ms=(
+                int((time.monotonic() - attempt_started) * 1000)
+                if msg and not data.get("error")
+                else 0
+            ),
             tools_offered=bool(forward_body.get("tools")),
             tool_calls=msg.get("tool_calls") or [],
             content=msg.get("content") or "",
