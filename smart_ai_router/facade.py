@@ -116,6 +116,7 @@ class CapabilityRouter:
         exclude: set[str] | None = None,
         scope: ModelScope | None = None,
         agent_mode: bool = False,
+        allow_explicit_only: bool = False,
     ) -> RouteDecision:
         """select() over an explicit candidate pool instead of the whole store.
 
@@ -136,6 +137,7 @@ class CapabilityRouter:
             scope=scope,
             thresholds=self._thresholds,
             agent_mode=agent_mode,
+            allow_explicit_only=allow_explicit_only,
         )
 
     # ── Capabilities ───────────────────────────────────────────────────────────

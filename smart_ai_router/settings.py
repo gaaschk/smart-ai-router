@@ -160,6 +160,17 @@ SPECS: tuple[SettingSpec, ...] = (
         "excluded from routing (case-insensitive). e.g. mxfp8",
     ),
     SettingSpec(
+        key="explicit_only_models",
+        env="SMART_ROUTER_EXPLICIT_ONLY_MODELS",
+        type="str",
+        default="",
+        label="Explicit-only models",
+        group="Routing",
+        help="Comma-separated model ID substrings excluded from automatic picks, "
+        "retries and internal helpers. A matching smart-<family> pin or exact "
+        "catalog model ID opts in; model denylist and key scopes still apply.",
+    ),
+    SettingSpec(
         key="agent_denylist",
         env="SMART_ROUTER_AGENT_DENYLIST",
         type="str",

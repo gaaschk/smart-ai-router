@@ -66,6 +66,7 @@ from smart_ai_router.proxy_body import (
 )
 from smart_ai_router.proxy_headers import build_routing_headers
 from smart_ai_router.proxy_headers import header_safe as _header_safe
+from smart_ai_router.router import explicit_only_patterns, is_explicit_only
 from smart_ai_router.scope import ModelScope, parse_scope
 from smart_ai_router.taxonomy import DomainNeed, PromptProfile
 from smart_ai_router.tools import tool_schemas as _tool_schemas
@@ -597,13 +598,13 @@ def _classifier_targets(cr) -> list[ClassifierTarget]:
     """
     targets: list[ClassifierTarget] = []
     local = classifier_model()
-    if local:
+    if local and not is_explicit_only(local):
         targets.append(
             ClassifierTarget(model=local, base_url=_ollama_base(cr), label="llm")
         )
     fallback = classifier_fallback_model()
     or_key = _openrouter_key(cr)
-    if fallback and or_key:
+    if fallback and or_key and not is_explicit_only(fallback):
         targets.append(
             ClassifierTarget(
                 model=fallback,
@@ -1407,7 +1408,31 @@ async def chat_completions(request: Request):
         )
     est_tokens = _estimate_request_tokens(messages, body.get("tools"))
 
-    if is_orchestrator:
+    exact_model = None
+    if not is_orchestrator and not pool_pin and is_explicit_only(requested_model):
+        named = requested_model.strip().lower()
+        exact_model = next(
+            (
+                spec
+                for spec in cr.all_models()
+                if named == spec.value.lower()
+                or (
+                    spec.value.lower().startswith("openrouter/")
+                    and named == spec.value.lower().removeprefix("openrouter/")
+                )
+            ),
+            None,
+        )
+        if exact_model is None:
+            raise HTTPException(
+                status_code=422,
+                detail="Unknown explicit model ID; use a catalog ID or a smart-<family> alias.",
+            )
+    explicit_family = bool(pool_pin and pool_pin in explicit_only_patterns())
+    explicit_request = exact_model is not None or explicit_family
+    if exact_model is not None:
+        candidates = [exact_model]
+    elif is_orchestrator:
         candidates = [s for s in cr.all_models() if _orchestrator_capable(s)]
         if not candidates:
             raise HTTPException(
@@ -1418,6 +1443,8 @@ async def chat_completions(request: Request):
         # `smart-<vendor>` pins the vendor and nothing else: the profile still
         # picks *which* of that vendor's models, exactly as on the open pool.
         candidates = _pinned_pool(pool_pin, cr.all_models())
+        if explicit_family:
+            candidates = [s for s in candidates if pool_pin in s.value.lower()]
         if not candidates:
             raise HTTPException(
                 status_code=422,
@@ -1511,6 +1538,9 @@ async def chat_completions(request: Request):
         return TracedUpstream(upstream, trace, routed_model) if trace else upstream
 
     canary_used = decision is not None
+
+    if explicit_request:
+        route_kw["allow_explicit_only"] = True
 
     def _pick(
         exclude: set[str],
@@ -1658,7 +1688,9 @@ async def chat_completions(request: Request):
     # Claude is the most expensive tier, so surface a note to the user.
     # A pinned request is excluded for the same reason orchestrator mode is: the
     # caller named the vendor, so "this cost you Claude money" is not news.
-    claude_tier = not (is_orchestrator or pool_pin) and "claude" in routed_model.lower()
+    claude_tier = not (is_orchestrator or pool_pin or explicit_request) and (
+        "claude" in routed_model.lower()
+    )
 
     # Nothing available cleared every bar this prompt sets, so the pick is the
     # closest miss rather than a qualified model. This is the case the old router
@@ -1905,7 +1937,8 @@ async def chat_completions(request: Request):
         routed_model = nxt.model
         request.state.routed_model = routed_model
         request.state.usage_escalated = not nxt.qualified or (
-            not (is_orchestrator or pool_pin) and "claude" in routed_model.lower()
+            not (is_orchestrator or pool_pin or explicit_request)
+            and "claude" in routed_model.lower()
         )
         base_url, api_key, real_model = _resolve_provider(routed_model, cr)
         routed_spec = cr.get_model(routed_model)

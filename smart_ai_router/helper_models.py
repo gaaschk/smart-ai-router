@@ -100,6 +100,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from smart_ai_router import settings as _settings
+from smart_ai_router.router import is_explicit_only
 from smart_ai_router.taxonomy import DomainNeed, PromptProfile
 
 # Setting value that means "let the router decide". A word rather than an empty
@@ -164,6 +165,8 @@ def resolve(task: HelperTask, cr) -> HelperChoice | None:
     if not setting:
         return None
     if setting.lower() != AUTO:
+        if is_explicit_only(setting):
+            return None
         return HelperChoice(model=setting, why="pinned in settings", pinned=True)
 
     try:
