@@ -252,6 +252,25 @@ curl -X PUT http://localhost:8001/api/providers/openrouter \
 curl -X POST http://localhost:8001/api/sync -H 'Content-Type: application/json' -d '{}'
 ```
 
+### Routing shadow pilot: all chat and Responses routing
+
+Enable `routing_shadow` in Settings (off by default) to record a `routing_shadow`
+event for Chat Completions and Responses requests that reach model selection,
+including streaming, tool use, and vendor-pinned pools. It compares the live first
+pick with the one the existing keyword classifier would make. It uses the
+same capability, key scope, candidate pool, circuit, and cooldown rules,
+including the same orchestrator canary assignment. Requests already routed
+with keywords or the empty-prompt default do not repeat selection.
+
+The trace includes the request ID, routing mode, classifier method and time,
+the two model picks and whether each cleared its profile's qualification bar,
+and comparison time. It does not record prompts, labels inferred from them,
+account identifiers, or responses. An unsuccessful selection is marked as
+such. Endpoints that do not use chat model selection (such as embeddings) and
+requests rejected before selection have no comparison. The shadow candidate
+is never called, so the trace cannot prove answer quality or provider latency.
+This setting does not enable classifier bypass or change live routing.
+
 ### Operations routing shadow pilot
 
 Enable `operations_routing_shadow` in Settings (off by default). The router

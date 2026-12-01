@@ -521,3 +521,206 @@ def test_operations_shadow_never_changes_live_pick_or_dispatches_again(
     assert event["actual_model"] == event["profile_model"] == "openrouter/cheap-coder"
     assert event["weighted_model"] == "openrouter/predictable"
     assert event["classification_ms"] >= 0
+
+
+def _shadow_events(capsys):
+    return [
+        json.loads(line.removeprefix("[request_trace] "))
+        for line in capsys.readouterr().err.splitlines()
+        if line.startswith("[request_trace] ")
+    ]
+
+
+def _install_shadow_challenger(client, monkeypatch):
+    from smart_ai_router.taxonomy import DomainNeed, PromptProfile
+
+    client.store.upsert_model(
+        ModelSpec(
+            value="openrouter/law-model",
+            provider="openrouter",
+            cost=2,
+            ctx_k=200,
+            reliability=1.0,
+            profile={"law_regulatory": 1.0},
+        )
+    )
+
+    async def classify(*_args, **_kwargs):
+        return PromptProfile(
+            domains=(DomainNeed("law_regulatory", "specialist"),)
+        ), "llm"
+
+    monkeypatch.setattr(
+        "smart_ai_router.api.proxy.classify_profile_two_speed", classify
+    )
+
+
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/responses"])
+def test_routing_shadow_compares_without_dispatching_keyword_pick(
+    client, monkeypatch, capsys, path
+):
+    _install_shadow_challenger(client, monkeypatch)
+    monkeypatch.setenv("SMART_ROUTER_ROUTING_SHADOW", "true")
+    sentinel = "Write a Python function. Private prompt sentinel."
+    body = {"model": "smart-auto", "stream": False}
+    if path == "/v1/responses":
+        body.update(input=sentinel, store=False)
+    else:
+        body.update(agent=False, messages=[{"role": "user", "content": sentinel}])
+    r = client.post(path, json=body, headers={"X-Smart-Router-Memory": "off"})
+    assert r.status_code == 200
+    assert r.headers["X-Routed-Model"] == "openrouter/law-model"
+    assert [b["model"] for b in client.sent] == ["law-model"]
+    records = _shadow_events(capsys)
+    (event,) = [row for row in records if row["event"] == "routing_shadow"]
+    assert event["request_id"] == r.headers["X-Request-ID"]
+    assert event["actual_model"] == "openrouter/law-model"
+    assert event["keyword_model"] == "openrouter/cheap-coder"
+    assert event["mode"] == "open_pool"
+    assert event["actual_qualified"] and event["keyword_qualified"]
+    assert event["classification_ms"] >= 0 and event["comparison_ms"] >= 0
+    assert sentinel not in json.dumps(records)
+
+
+def test_routing_shadow_honors_pinned_pool_and_cooldown_fallback(
+    client, monkeypatch, capsys
+):
+    _install_shadow_challenger(client, monkeypatch)
+    monkeypatch.setenv("SMART_ROUTER_ROUTING_SHADOW", "true")
+    client.store.upsert_model(
+        ModelSpec(
+            value="ollama/excluded-cheap",
+            provider="ollama",
+            cost=0,
+            ctx_k=200,
+            reliability=1.0,
+            profile={"software_engineering": 1.0, "law_regulatory": 1.0},
+        )
+    )
+    monkeypatch.setattr(
+        client.app.state.capability_router,
+        "cooling_models",
+        lambda **_: {"openrouter/law-model", "openrouter/cheap-coder"},
+    )
+    r = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "smart-openrouter",
+            "agent": False,
+            "messages": [{"role": "user", "content": "Write a Python function."}],
+        },
+    )
+    assert r.status_code == 200
+    (event,) = [
+        row for row in _shadow_events(capsys) if row["event"] == "routing_shadow"
+    ]
+    assert event["mode"] == "pinned_pool"
+    assert event["actual_model"] == "openrouter/law-model"
+    assert event["keyword_model"] == "openrouter/cheap-coder"
+    assert [b["model"] for b in client.sent] == ["law-model"]
+
+
+def test_routing_shadow_disabled_and_shadow_failure_are_observational(
+    client, monkeypatch, capsys
+):
+    _install_shadow_challenger(client, monkeypatch)
+
+    def broken(_text):
+        raise ValueError("private shadow error")
+
+    monkeypatch.setattr("smart_ai_router.api.proxy.classify_profile", broken)
+    monkeypatch.setenv("SMART_ROUTER_ROUTING_SHADOW", "false")
+    assert _chat(client, "Write a Python function.").status_code == 200
+    assert not any(row["event"] == "routing_shadow" for row in _shadow_events(capsys))
+
+    monkeypatch.setenv("SMART_ROUTER_ROUTING_SHADOW", "true")
+    assert _chat(client, "Write a Python function.").status_code == 200
+    (event,) = [
+        row for row in _shadow_events(capsys) if row["event"] == "routing_shadow"
+    ]
+    assert event["outcome"] == "comparison_failed"
+    assert event["keyword_model"] is None
+    assert "private shadow error" not in json.dumps(event)
+    assert [b["model"] for b in client.sent] == ["law-model", "law-model"]
+
+
+def test_routing_shadow_reports_when_live_already_uses_keywords(
+    client, monkeypatch, capsys
+):
+    monkeypatch.setenv("SMART_ROUTER_ROUTING_SHADOW", "true")
+    r = _chat(client, "Write a Python function.")
+    assert r.status_code == 200
+    (event,) = [
+        row for row in _shadow_events(capsys) if row["event"] == "routing_shadow"
+    ]
+    assert event["classifier"] == "keyword"
+    assert event["actual_model"] == event["keyword_model"] == "openrouter/cheap-coder"
+    assert len(client.sent) == 1
+
+
+def test_routing_shadow_streams_only_live_pick_within_key_scope(
+    client, monkeypatch, capsys
+):
+    from contextlib import asynccontextmanager
+
+    from smart_ai_router.scope import ModelScope
+
+    _install_shadow_challenger(client, monkeypatch)
+    monkeypatch.setenv("SMART_ROUTER_ROUTING_SHADOW", "true")
+    monkeypatch.setattr(
+        "smart_ai_router.api.proxy._request_scope",
+        lambda _request: ModelScope(allow=("law-model",)),
+    )
+
+    @asynccontextmanager
+    async def fake_stream(self, method, url, **kwargs):
+        client.sent.append(kwargs["json"])
+
+        class Reply:
+            status_code = 200
+
+            async def aiter_raw(self):
+                yield b'data: {"choices":[{"delta":{"content":"answer."},"finish_reason":"stop"}]}\n\n'
+                yield b"data: [DONE]\n\n"
+
+        yield Reply()
+
+    monkeypatch.setattr(httpx.AsyncClient, "stream", fake_stream)
+    r = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "smart-auto",
+            "agent": False,
+            "stream": True,
+            "messages": [{"role": "user", "content": "Write a Python function."}],
+        },
+        headers={"X-Smart-Router-Memory": "off"},
+    )
+    assert r.status_code == 200 and "data: [DONE]" in r.text
+    assert [b["model"] for b in client.sent] == ["law-model"]
+    (event,) = [
+        row for row in _shadow_events(capsys) if row["event"] == "routing_shadow"
+    ]
+    assert event["actual_model"] == event["keyword_model"] == "openrouter/law-model"
+    assert event["actual_qualified"] is True
+    assert event["keyword_qualified"] is False
+
+
+def test_routing_shadow_labels_selection_failure_without_forwarding(
+    client, monkeypatch, capsys
+):
+    from smart_ai_router.scope import ModelScope
+
+    monkeypatch.setenv("SMART_ROUTER_ROUTING_SHADOW", "true")
+    monkeypatch.setattr(
+        "smart_ai_router.api.proxy._request_scope",
+        lambda _request: ModelScope(deny=("openrouter/",)),
+    )
+    r = _chat(client, "Write a Python function.")
+    assert r.status_code == 422
+    assert not client.sent
+    (event,) = [
+        row for row in _shadow_events(capsys) if row["event"] == "routing_shadow"
+    ]
+    assert event["outcome"] == "live_selection_failed"
+    assert event["request_id"] == r.headers["X-Request-ID"]
