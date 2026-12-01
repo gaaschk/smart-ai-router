@@ -32,6 +32,7 @@ continuous score.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 # ── Fields ────────────────────────────────────────────────────────────────────
@@ -172,6 +173,31 @@ _MAX_BUMP = 0.08
 # No requirement may exceed this; above it, nothing would ever qualify and the
 # escalation path would fire on prompts that a top model handles fine.
 _MAX_REQUIREMENT = 0.97
+
+# ── Current-info detection regex (single source of truth) ────────────────────
+#
+# The answer depends on facts that move after training. Two kinds of cue:
+# explicit recency words, and questions whose answers changed since the model
+# stopped learning — "how many teams are in the WNBA" is the reported case.
+#
+# A bare four-digit year is included because a prompt naming one asks about a
+# specific moment, and the model's sense of "now" cannot be trusted. Deliberately
+# broader than the long-form cues: a false positive here costs ~$0.007 per search,
+# a false negative is a confidently wrong answer.
+_CURRENT_INFO_RE = re.compile(
+    r"\b(?:current\w*|currently|latest|most recent|recent\w*|today|todays|"
+    r"tonight|yesterday|this (?:year|month|week|season)|"
+    r"right now|as of|up[- ]to[- ]date|so far|"
+    r"news|headline\w*|breaking|announce\w*|release\w*|launch\w*|"
+    r"who won|standing\w*|score\w*|schedule\w*|roster\w*|lineup\w*|"
+    r"price|prices|cost of|stock|share price|exchange rate|"
+    # "still" only in shapes asking whether something has since changed — not bare.
+    r"still (?:the|in|a|an|called|named|true|valid|active|available|"
+    r"supported|maintained|around|working)\b|"
+    r"how many (?:teams|players|members|states|countries|models)|"
+    r"\b20[2-9]\d)\b",
+    re.IGNORECASE,
+)
 
 # Legacy complexity summary. The profile is the real signal; these labels exist
 # because the usage log, X-Complexity, and the dashboard still speak them. The

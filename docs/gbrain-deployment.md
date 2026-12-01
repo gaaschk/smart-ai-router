@@ -180,3 +180,11 @@ save-back path); pass a custom string if calling the tool directly.
 *after* the JSON argument, not before it (unlike `gbrain sources add`, which
 takes its flags in the usual position). `gbrain_client.py`'s `_call()`
 always appends `--source` last for this reason.
+
+### Skip GBrain for an individual API call
+
+Send `X-Smart-Router-Memory: off` to skip both GBrain retrieval and GBrain
+save-back for the request. If omitted, GBrain keeps its normal behavior.
+Successful responses echo the effective mode in the same header. This changes
+GBrain only; it does not disable routing, usage accounting, provider retention,
+or Responses API storage. `agent: false` disables router-managed tools, not GBrain.

@@ -183,6 +183,21 @@ def capabilities(request: Request):
     )
 
 
+@api_router.get("/profile-coverage")
+def profile_coverage(request: Request):
+    """How much of the catalog's profile *shape* has been judged.
+
+    Routing quality rests on model profiles: benchmarks own the level, the cue
+    table plus the optional LLM rater own the shape. This reports, per model,
+    whether its shape is LLM-rated, cue-table-only, or flat — where flat is the
+    signature of a vendor blurb that matched no cue, the case profile routing
+    exists to eliminate. Read-only and cheap; admin-only because the counts
+    describe the whole catalog.
+    """
+    _require_admin(request)
+    return _router_instance(request).profile_coverage()
+
+
 def _whoami(**fields) -> WhoAmIResponse:
     """One whoami answer, with the flags every branch shares filled in.
 
@@ -271,19 +286,17 @@ async def sync(body: SyncRequest, request: Request):
         ollama_base_url=body.ollama_base_url,
         timeout=body.timeout,
     )
-    profiled, pending = await _profile_new_models(
+
+    # Post-sync lifecycle: rating new models and probing tool support. Extracted
+    # to one helper so every sync path shares the same best-effort rules.
+    profiled, pending = await _after_sync(
         cr,
         result,
-        body.profile,
+        profile=body.profile,
         admin=_is_admin(request),
         user=getattr(request.state, "user", "") or "",
     )
-    try:
-        from smart_ai_router.tool_probe import probe_models
 
-        await probe_models(cr)
-    except Exception:  # noqa: BLE001 — an optional pass must not fail a sync
-        pass
     return SyncResponse(
         added=result.added,
         updated=result.updated,
@@ -352,6 +365,44 @@ def _rater_target(cr, pinned: str = "") -> tuple[str, str, str, str] | None:
             ),
         )
     return base_url, api_key, real_model, choice.why
+
+
+async def _after_sync(
+    cr,
+    result,
+    *,
+    profile: bool | None,
+    admin: bool,
+    user: str,
+):
+    """After a catalog sync, update profiles and probe tool support.
+
+    1. Rate models whose profile evidence changed (see _profile_new_models).
+    2. Fire the tool-call probe so a fresh catalog quickly learns real health.
+
+    Both passes are best-effort: any error is appended to ``result.errors`` but
+    never fails the sync itself. Returns ``(profiled_report, pending)`` mirroring
+    the fields in ``SyncResponse``.
+    """
+    # Profile new/changed models ------------------------------------------------
+    profiled, pending = await _profile_new_models(
+        cr,
+        result,
+        profile,  # request override or None to fall back to setting
+        admin=admin,
+        user=user,
+    )
+
+    # Probe tool-calling --------------------------------------------------------
+    try:
+        from smart_ai_router.tool_probe import probe_models
+
+        await probe_models(cr)
+    except Exception as exc:  # noqa: BLE001
+        # Optional pass: record but never fail the sync.
+        result.errors.append(f"tool probe failed: {exc}")
+
+    return profiled, pending
 
 
 async def _profile_new_models(

@@ -31,7 +31,6 @@ import time
 from typing import Any, AsyncIterator
 
 import httpx
-from smart_ai_router.api.request_trace import TracedUpstream, trace_event
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
@@ -39,10 +38,12 @@ from smart_ai_router import capture as _capture
 from smart_ai_router import helper_models as _helpers
 from smart_ai_router import overhead as _overhead
 from smart_ai_router import ops_shadow
+from smart_ai_router import profile_cache as _profile_cache
 from smart_ai_router import public_access as _public
 from smart_ai_router import self_signup as _signup
 from smart_ai_router import settings as _settings
 from smart_ai_router.agent_loop import run_agent_loop
+from smart_ai_router.api.request_trace import TracedUpstream, trace_event
 from smart_ai_router.classifier import classify_profile, is_actionable
 from smart_ai_router.fileref import FileRefError, contains_image, resolve_file_refs
 from smart_ai_router.gbrain_client import get_client as get_gbrain
@@ -55,6 +56,16 @@ from smart_ai_router.llm_classifier import (
 )
 from smart_ai_router.models import ModelSpec, UsageRecord
 from smart_ai_router.ratelimit import check_rate_limit, window_start_for
+from smart_ai_router.proxy_body import (
+    _cache_marked as _cache_marked,
+    _default_max_tokens as _default_max_tokens,
+    _drop_unsupported as _drop_unsupported,
+    _inject_cache_breakpoints as _inject_cache_breakpoints,
+    _output_budget as _output_budget,
+    _supports_cache_control as _supports_cache_control,
+)
+from smart_ai_router.proxy_headers import build_routing_headers
+from smart_ai_router.proxy_headers import header_safe as _header_safe
 from smart_ai_router.scope import ModelScope, parse_scope
 from smart_ai_router.taxonomy import DomainNeed, PromptProfile
 from smart_ai_router.tools import tool_schemas as _tool_schemas
@@ -89,7 +100,7 @@ _OPENROUTER_BASE = "https://openrouter.ai/api/v1"
 # Model-name markers that force the tool-capable orchestrator path.
 _ORCHESTRATOR_MARKERS = ("smart-orchestrator", "orchestrator")
 
-# Routing-mode names meaning "the whole catalog" — which is also what any
+# Routing-mode names meaning "the whole catalog" - which is also what any
 # unrecognized name has always meant. Listed explicitly so `smart-openai` (a
 # vendor pin) can be told apart from `smart-opnai` (a typo): the typo has to fail
 # loudly, because silently widening to every vendor looks exactly like a pin that
@@ -136,7 +147,7 @@ def _pinned_pool(pin: str, models: list[ModelSpec]) -> list[ModelSpec]:
 
     The fallback is what makes the feature match how people actually name things:
     `smart-grok` and `smart-sonnet` are the obvious requests, and neither is a
-    vendor — those models ship under x-ai and anthropic. Vendor first so an exact
+    vendor - those models ship under x-ai and anthropic. Vendor first so an exact
     vendor never loses to a coincidental substring elsewhere in the catalog.
     """
     return [s for s in models if pin in _vendor_tokens(s)] or [
@@ -144,25 +155,10 @@ def _pinned_pool(pin: str, models: list[ModelSpec]) -> list[ModelSpec]:
     ]
 
 
-def _default_max_tokens() -> int:
-    """Output-token ceiling applied when a caller omits max_tokens.
-
-    max_tokens caps *output* only (for reasoning models: thinking + answer), so
-    a stingy default silently truncates responses — the common empty-content /
-    finish_reason:"length" failure. OpenAI/ChatGPT treat max_tokens as optional
-    (unbounded up to context), but many providers here default low, so we set a
-    generous floor that leaves room for a reasoning budget plus a real answer.
-
-    UI-managed (Settings page) with SMART_ROUTER_DEFAULT_MAX_TOKENS as env
-    fallback, so a deployment hitting truncation can raise it without a deploy.
-    """
-    return max(1, _settings.get_int("default_max_tokens"))
-
-
 # Header the chat page sends on its own requests. The distinction matters because
 # the two kinds of caller want opposite things from us: a browser wants a rendered
 # document, while a program driving `/v1` wants exactly the messages it sent and
-# nothing else — an injected system turn changes its output, and because the turn
+# nothing else - an injected system turn changes its output, and because the turn
 # becomes conversation history it keeps changing it for the rest of the session.
 # So the capability note below is browser-only, and this is how we can tell.
 _UI_CLIENT_HEADER = "x-smart-router-client"
@@ -178,13 +174,13 @@ def _is_ui_client(request) -> bool:
 def _rich_output_preamble() -> str:
     """A system turn telling the model what the chat page can actually render.
 
-    Without it a model has no way to know, and defaults to plain prose — which is
+    Without it a model has no way to know, and defaults to plain prose - which is
     why asking for something visual produced no visuals. Nothing here asks for
     decoration: it says what the surface supports and leaves the judgement of
     whether a diagram helps to the model, because a mandatory chart on a prompt
     that didn't want one is worse than no chart.
 
-    UI-managed so the wording is tunable without a deploy, and blankable — an
+    UI-managed so the wording is tunable without a deploy, and blankable - an
     operator who wants the model unprompted sets it to empty.
     """
     return (_settings.get("chat_rich_output_prompt") or "").strip()
@@ -194,7 +190,7 @@ def _todays_date_note() -> str:
     """A system turn stating today's date.
 
     A model has no clock. Asked what is current it answers from training and calls
-    a 2024 season "current" in 2026, with no way to notice — the reported bug, and
+    a 2024 season "current" in 2026, with no way to notice - the reported bug, and
     half of it is fixed by this one line, no search required. Knowing the date is
     also what lets a model say "my information may be out of date" instead of
     asserting a stale fact, and what makes "this year" resolvable at all.
@@ -204,8 +200,8 @@ def _todays_date_note() -> str:
     """
     return (
         f"Today's date is {_dt.date.today().isoformat()}. Your training data has a "
-        "cutoff before this. For anything that can change over time — who holds a "
-        "position, prices, counts, standings, what is 'current' or 'latest' — say "
+        "cutoff before this. For anything that can change over time - who holds a "
+        "position, prices, counts, standings, what is 'current' or 'latest' - say "
         "plainly that your information may be out of date, and give the date your "
         "figure refers to rather than calling it current."
     )
@@ -216,14 +212,14 @@ def _web_search_plugin(profile, model_value: str) -> list[dict] | None:
 
     Search runs provider-side: OpenRouter does the retrieval, puts the results in
     front of the model, and returns citations as message annotations. That is the
-    reason this is a body field and not a tool in tools.py — a `web_search` tool
+    reason this is a body field and not a tool in tools.py - a `web_search` tool
     would mean an agent loop, several round trips, and a search API key of our own,
     to arrive at the same place.
 
     Returns None when it can't or shouldn't run, and the caller reports which:
     OpenRouter-only, since a local Ollama model and Bedrock's OpenAI-compatible
-    endpoint both ignore `plugins`. Answering unsearched is the right fallback —
-    the alternative is refusing a question the model can still partly answer — but
+    endpoint both ignore `plugins`. Answering unsearched is the right fallback -
+    the alternative is refusing a question the model can still partly answer - but
     it is only honest if the caller can tell, hence X-Web-Search.
     """
     if not _settings.get_bool("web_search_enabled"):
@@ -240,222 +236,6 @@ def _web_search_plugin(profile, model_value: str) -> list[dict] | None:
             "max_results": max(1, _settings.get_int("web_search_max_results")),
         }
     ]
-
-
-def _output_budget(profile, spec=None) -> int:
-    """Output ceiling for a caller who didn't name one, given what they asked for.
-
-    One number cannot serve both "what's the capital of France" and "write me a
-    short story". Sized for the first, the second comes back a paragraph long and
-    cut mid-sentence; sized for the second, every trivial question carries a
-    budget it will never use — which costs nothing directly, since billing follows
-    the tokens actually written, but on a reasoning model an oversized budget is an
-    invitation to think for a while.
-
-    So the prompt profile decides. It already knows the answer is a document (see
-    `PromptProfile.is_long_form`), and it knew it *before* this function existed —
-    the information was there and simply wasn't being used. Never lowers the
-    ordinary default: an operator who raised that meant it.
-
-    Then the model's own ceiling clamps whatever we arrived at, because asking for
-    more than a model can emit is not a harmless overshoot — several providers
-    reject the call, which turns a long answer into no answer at all. Output limits
-    on the live catalog run from 2048 to 1.8M, so this is the difference between a
-    generous setting and a broken one. `max_output == 0` means the catalog didn't
-    say; we send the budget unclamped, which is right for local models (Ollama
-    treats max_tokens as num_predict and just stops).
-    """
-    base = _default_max_tokens()
-    want = base
-    if profile is not None and profile.is_long_form():
-        want = max(base, _settings.get_int("long_form_max_tokens"))
-    limit = int(getattr(spec, "max_output", 0) or 0)
-    if limit > 0:
-        want = min(want, limit)
-    return max(1, want)
-
-
-# Thinking knobs, in every spelling a client might use: OpenAI's
-# `reasoning_effort`, OpenRouter's `reasoning` config object and its legacy
-# `include_reasoning` bool, and Anthropic's `thinking` (which is what a
-# translation layer in front of the router forwards).
-_REASONING_PARAMS = ("reasoning", "reasoning_effort", "include_reasoning", "thinking")
-
-
-def _drop_unsupported(forward_body: dict, spec) -> list[str]:
-    """Remove params the *routed* model can't take. Returns what was removed.
-
-    The caller names a model class ("smart-worker") and never learns which model
-    answered, so every model-specific knob in its body is a guess about a pick it
-    can't see — and a wrong guess is not ignored, it is a provider 400 that turns
-    a routed request into no answer at all:
-
-        reasoning_effort + a coding prompt → ollama/qwen3-coder:30b
-        → 400 '"qwen3-coder:30b" does not support thinking'
-
-    Only the flags the catalog actually tracks can be filtered honestly, so this
-    is deliberately narrow — a knob we have no capability bit for is left alone
-    rather than guessed at. An unknown spec (`None`) is treated as incapable:
-    dropping a preference degrades the answer, a 400 removes it.
-    """
-    if getattr(spec, "reasoning", False):
-        return []
-    dropped = [p for p in _REASONING_PARAMS if p in forward_body]
-    for p in dropped:
-        forward_body.pop(p)
-    return dropped
-
-
-# ── prompt caching ────────────────────────────────────────────────────────────
-# The single largest cost lever this router has, and for a long time the one it
-# wasn't pulling. Measured from the live usage log: 92% of lifetime spend was one
-# five-minute coding session — 52 requests, median 69,571 prompt tokens each,
-# every one of them re-sending the same growing prefix, `cached_tokens: 0`
-# throughout. Routing had nothing left to give there (the pick was already Haiku,
-# the cheapest Claude), so the money was never in *which* model answered. It was
-# in being billed full price for the same 60k tokens 52 times.
-#
-# Anthropic caches only what you mark; OpenRouter passes `cache_control` through
-# to it. A client that sets its own breakpoints loses them to the Anthropic→OpenAI
-# translation layer in front of the router (LiteLLM strips every one), so by the
-# time a body arrives here the intent is gone and no client can restore it. The
-# router is the last place that can.
-
-# Minimum prompt Anthropic will cache at all: 1024 tokens on Sonnet/Opus, 2048 on
-# Haiku. Below it a breakpoint is ignored rather than an error, so this guard is
-# about not writing pointless markers — and it takes the larger number because
-# cheapest-qualified-wins routes to Haiku often.
-_CACHE_MIN_TOKENS = 2048
-
-
-def _supports_cache_control(routed_model: str) -> bool:
-    """Whether an explicit cache breakpoint does anything for this model.
-
-    Claude is the family that *requires* one: OpenAI, Grok and DeepSeek cache long
-    prefixes automatically on OpenRouter, and Ollama has no prompt cache to mark.
-    So the set of models a breakpoint helps is exactly the Claude family — which
-    its id names precisely.
-
-    OpenRouter only. Bedrock also serves Claude and also has prompt caching, but
-    AWS's OpenAI-compatible Chat Completions docs never mention `cache_control`
-    or `cachePoint` — those only appear under the native Converse API
-    (`cachePoint`, a standalone content block) and the native Anthropic
-    Messages/InvokeModel API (`cache_control`, inside a content block). Nothing
-    suggests the OpenAI-shaped body this proxy sends passes it through, so this
-    stays Bedrock-excluded — the same call as `structured_outputs` in sync.py,
-    where the safe direction is to not claim a capability rather than to trust
-    one. Not live-tested against a real Bedrock account (only doc research);
-    revisit if that ever becomes possible.
-
-    ponytail: an id substring, not a stored capability. The honest signal is
-    OpenRouter's per-model `pricing.input_cache_read`, which sync doesn't keep —
-    add a column when a second family needs explicit breakpoints.
-    """
-    m = routed_model.lower()
-    return m.startswith("openrouter/") and "claude" in m
-
-
-def _cache_marked(msg: dict) -> dict | None:
-    """`msg` with a cache breakpoint on its last content block, or None if it has
-    no content to hang one on (an assistant turn that is nothing but tool_calls).
-
-    Copies rather than mutating: these dicts come straight from the request body
-    and are shared with it.
-    """
-    content = msg.get("content")
-    if isinstance(content, str):
-        if not content.strip():
-            return None
-        return {
-            **msg,
-            "content": [
-                {
-                    "type": "text",
-                    "text": content,
-                    "cache_control": {"type": "ephemeral"},
-                }
-            ],
-        }
-    if isinstance(content, list):
-        for i in range(len(content) - 1, -1, -1):
-            block = content[i]
-            if isinstance(block, dict) and block.get("type"):
-                blocks = list(content)
-                blocks[i] = {**block, "cache_control": {"type": "ephemeral"}}
-                return {**msg, "content": blocks}
-    return None
-
-
-def _inject_cache_breakpoints(
-    forward_body: dict, routed_model: str, est_tokens: int, *, loops: bool = False
-) -> int:
-    """Mark this request's stable prefix as cacheable. Returns breakpoints set.
-
-    Two of them, which is the standard shape for a growing conversation:
-
-    1. **End of the system block.** Anthropic's cache prefix is ordered
-       tools → system → messages, so a breakpoint here also covers the tool
-       definitions — which is where the tokens actually are. (Measured on a real
-       Claude Code request: 146,296 of 153,507 bytes were tool schemas, ~40k
-       tokens, against ~1.9k tokens of conversation.) That matters because a
-       breakpoint on `tools` itself isn't expressible in the OpenAI wire shape,
-       and this makes one unnecessary.
-    2. **End of the history.** Rolling: what this turn writes, the next turn
-       reads, since each turn's prefix contains the last one's.
-
-    Three guards, each of which is a way injecting could *cost* money or break:
-
-    - Second turn onward only. A cache write is billed at 1.25×, a read at 0.10×,
-      so a marker nobody comes back to read is a 25% surcharge. An assistant turn
-      in the history is proof the client re-sends its prefix, which is the thing
-      that makes a write pay for itself. `loops=True` is the same proof arrived at
-      differently: agent mode re-sends the whole prefix on every round of its tool
-      loop, so even a first turn is guaranteed to read back what it writes — and
-      that loop is precisely the traffic shape the burst was made of.
-    - Above `_CACHE_MIN_TOKENS`, below which Anthropic ignores the marker anyway.
-      `est_tokens` counts messages only, so tools are excluded and the estimate
-      errs low — the guard is conservative in the harmless direction.
-    - Never over a caller that set its own breakpoints. It knows its prefix better
-      than this heuristic does; the only reason to guess is that its intent
-      usually doesn't survive translation.
-    """
-    if not _settings.get_bool("prompt_caching"):
-        return 0
-    if not _supports_cache_control(routed_model) or est_tokens < _CACHE_MIN_TOKENS:
-        return 0
-    msgs = list(forward_body.get("messages") or [])
-    if not loops and not any(m.get("role") == "assistant" for m in msgs):
-        return 0
-    if any(
-        isinstance(b, dict) and "cache_control" in b
-        for m in msgs
-        for b in (m.get("content") if isinstance(m.get("content"), list) else [])
-    ):
-        return 0
-
-    marked: set[int] = set()
-    system_i = max(
-        (i for i, m in enumerate(msgs) if m.get("role") == "system"), default=-1
-    )
-    if system_i >= 0:
-        stamped = _cache_marked(msgs[system_i])
-        if stamped is not None:
-            msgs[system_i] = stamped
-            marked.add(system_i)
-    # Backwards, because the final message can be an assistant turn carrying only
-    # tool_calls — nothing to mark, but the turn before it will have content.
-    for i in range(len(msgs) - 1, -1, -1):
-        if i in marked:
-            break
-        stamped = _cache_marked(msgs[i])
-        if stamped is not None:
-            msgs[i] = stamped
-            marked.add(i)
-            break
-
-    if marked:
-        forward_body["messages"] = msgs
-    return len(marked)
 
 
 # Seconds of silence in an SSE stream before we emit a keepalive comment. A
@@ -483,11 +263,11 @@ async def _with_heartbeat(
     """Yield from `gen`, injecting an SSE keepalive comment after every
     `interval` seconds of silence so a slow round never looks like a hang.
 
-    Implementation note — why a pump task and a queue instead of the obvious
+    Implementation note - why a pump task and a queue instead of the obvious
     `wait_for(shield(anext(...)))`:
 
     `asyncio.shield` deliberately leaves the inner `__anext__()` task *running*
-    when the outer `wait_for` times out (that's the point — we don't want a
+    when the outer `wait_for` times out (that's the point - we don't want a
     heartbeat tick to cancel an in-flight provider read). But an async
     generator may not be closed while one of its `__anext__()` calls is still
     in flight: when the client disconnects mid-stream, Starlette calls
@@ -497,7 +277,7 @@ async def _with_heartbeat(
         RuntimeError: aclose(): asynchronous generator is already running
 
     The generator then never unwinds, so the underlying httpx stream is never
-    released and the response wedges — the client's bubble stops updating and
+    released and the response wedges - the client's bubble stops updating and
     the request hangs until the read timeout. (Observed in production as
     "Task exception was never retrieved ... aclose(): asynchronous generator is
     already running".)
@@ -518,7 +298,7 @@ async def _with_heartbeat(
             await queue.put(("end", None))
         except asyncio.CancelledError:
             raise
-        except BaseException as exc:  # noqa: BLE001 — forwarded to the consumer
+        except BaseException as exc:  # noqa: BLE001 - forwarded to the consumer
             await queue.put(("error", exc))
 
     pump = asyncio.ensure_future(_pump())
@@ -527,7 +307,7 @@ async def _with_heartbeat(
             try:
                 kind, payload = await asyncio.wait_for(queue.get(), timeout=interval)
             except asyncio.TimeoutError:
-                # Silence from the provider — prove the connection is alive.
+                # Silence from the provider - prove the connection is alive.
                 yield b": keepalive\n\n"
                 continue
             if kind == "chunk":
@@ -567,7 +347,7 @@ def _estimate_request_tokens(messages: list, tools) -> int:
     Two inputs the per-message chars//4 heuristic missed, both measured on
     live traffic: agent-framework clients ship ~19K chars of tool definitions
     on every turn (none of it inside message content), and code-dense text
-    tokenizes nearer 3 chars/token than 4 — a repro against the live provider
+    tokenizes nearer 3 chars/token than 4 - a repro against the live provider
     counted 136,975 tokens on 390K chars. Under-counting here is not a
     rounding footnote: it is how an ~89K-estimated turn reached the provider
     as ~115K real tokens plus a 16K output budget and died as a 400 against a
@@ -592,8 +372,8 @@ class _StreamUsageScanner:
         self._buf = ""
         self.usage: dict | None = None
         self._content_len = 0
-        # Tool calls arrive as fragments — a name in one delta, arguments split
-        # across the next several — keyed by index. Accumulated here because the
+        # Tool calls arrive as fragments - a name in one delta, arguments split
+        # across the next several - keyed by index. Accumulated here because the
         # forwarded bytes are never buffered, so this scanner is the only place a
         # streamed reply can be observed at all. Used by turn capture; harmless
         # (a few hundred bytes) when capture is off.
@@ -655,7 +435,7 @@ class _StreamUsageScanner:
 
     @property
     def content_len(self) -> int:
-        """Characters of prose streamed (not stored anywhere — see capture.py)."""
+        """Characters of prose streamed (not stored anywhere - see capture.py)."""
         return self._content_len
 
     @property
@@ -712,7 +492,7 @@ def _message_text(msg: dict) -> str:
 
 
 def _extract_prompt(messages: list[dict]) -> str:
-    """The last user message — what the request is literally asking for.
+    """The last user message - what the request is literally asking for.
 
     This is the caller's own turn, used for GBrain retrieval and save-back where
     the point is the question itself. For routing, see _classify_text: the last
@@ -730,7 +510,7 @@ def _classify_text(messages: list[dict]) -> str:
 
     Profiling the last message alone is correct only for the first turn of a
     conversation. After that, an agentic session's user turns are routinely "you do
-    it", "continue", "yes" — three words that profile as trivial general knowledge
+    it", "continue", "yes" - three words that profile as trivial general knowledge
     while the tens of thousands of tokens of implementation work they refer to are
     invisible. The router then hands the hardest turn of the session to the
     cheapest model in the catalog, which is how a request to write a database
@@ -739,7 +519,7 @@ def _classify_text(messages: list[dict]) -> str:
 
     The context is **labelled** rather than concatenated, and that turned out to be
     the whole ballgame. Handed one undifferentiated blob, the triage model profiles
-    all of it, so a genuine change of subject gets dragged back to the old topic —
+    all of it, so a genuine change of subject gets dragged back to the old topic -
     measured on this deployment's own triage model, "unrelated: what's the capital
     of France?" after a planning conversation profiled `general/trivial` alone and
     `coding/hard` when the conversation was merely prepended. Telling the model
@@ -751,7 +531,7 @@ def _classify_text(messages: list[dict]) -> str:
     domain the user never asked for.
 
     Budgeted, because triage sits in front of every request and its latency is
-    added to every reply — an unbounded conversation would put the whole history
+    added to every reply - an unbounded conversation would put the whole history
     through a local 8B on every turn. The last message is always included in full,
     and with no earlier turns to add the text is returned bare, so a first turn
     classifies byte-for-byte as it did before.
@@ -811,8 +591,8 @@ def _openrouter_key(cr) -> str:
 def _classifier_targets(cr) -> list[ClassifierTarget]:
     """Build the ordered classifier fallback chain from config + providers.
 
-    1. Local Ollama model (fast, private, no rate limit) — primary.
-    2. A free OpenRouter model — resilience backstop, only if a key is stored.
+    1. Local Ollama model (fast, private, no rate limit) - primary.
+    2. A free OpenRouter model - resilience backstop, only if a key is stored.
     Either step is skipped when its model is unset or its provider unavailable.
     """
     targets: list[ClassifierTarget] = []
@@ -835,30 +615,18 @@ def _classifier_targets(cr) -> list[ClassifierTarget]:
     return targets
 
 
-def _header_safe(text: str, limit: int = 400) -> str:
-    """Make a human string safe to put in an HTTP header value.
-
-    Header values must be latin-1 encodable and single-line, and a non-encodable
-    character raises inside the response layer — which would turn an explanatory
-    header into a 500. Field labels are ASCII today, so this is a guard against
-    a future label (or a model-supplied string) rather than a live problem.
-    """
-    collapsed = " ".join(text.split())
-    return collapsed.encode("ascii", "replace").decode("ascii")[:limit]
-
-
 def _refine_target(cr) -> ClassifierTarget | None:
     """The second-pass profiler, or None when it isn't available.
 
     Which model this is comes from helper_models.resolve(), so by default it is
     the cheapest model that clears frontier depth and honors a JSON schema rather
-    than a name someone typed. Called lazily — only for a prompt that actually
-    escalates — because resolving it reads the model catalog.
+    than a name someone typed. Called lazily - only for a prompt that actually
+    escalates - because resolving it reads the model catalog.
 
     Absent an available model or a provider to reach it through, the two-speed
     chain simply routes on the local triage profile: a degraded routing decision,
     never a failed request. That is why the HTTPException _resolve_provider raises
-    is swallowed here — for a user request it is a fixable 422, but for an
+    is swallowed here - for a user request it is a fixable 422, but for an
     optional second opinion it is just a reason to skip.
     """
     choice = _helpers.resolve(_helpers.REFINE, cr)
@@ -879,7 +647,7 @@ def _refine_target(cr) -> ClassifierTarget | None:
 def _bedrock_base(cr) -> tuple[str, str] | None:
     """Return (base_url, api_key) for the stored bedrock provider, or None.
 
-    `/openai/v1` — not the bare `/v1` this used to send — because that's the
+    `/openai/v1` - not the bare `/v1` this used to send - because that's the
     path AWS's docs now document as the canonical OpenAI-compatible route on
     `bedrock-runtime` (a plain `/v1/chat/completions` shows up only as a
     legacy override in some SDK docs, never as the default). Unverified
@@ -958,7 +726,7 @@ def _resolve_provider(model_value: str, cr) -> tuple[str, str, str]:
         )
         return f"{base_url}/v1", "", real_model
 
-    # Unknown prefix — fall through to OpenRouter
+    # Unknown prefix - fall through to OpenRouter
     api_key = next(
         (p.api_key for p in cr.all_providers() if p.kind == "openrouter" and p.api_key),
         "",
@@ -1018,7 +786,7 @@ def _request_scope(request: Request) -> ModelScope | None:
 
     Anonymous visitors are the exception: their ceiling comes from the public
     access settings and the day's spend, not from a stored key, and it is never
-    None — an anonymous request is always scoped.
+    None - an anonymous request is always scoped.
 
     Self-issued keys are the same exception wearing a key. Their ceiling also has
     to move with the day's spend, so it can't live in the row; it is read live and
@@ -1043,7 +811,7 @@ def _cached_tokens(usage: dict | None) -> int:
     Two spellings: OpenAI's `prompt_tokens_details.cached_tokens`, which is what
     OpenRouter normalizes to, and Anthropic's own `cache_read_input_tokens` in
     case a provider leaks it through an OpenAI-shaped reply. Reading both is a
-    one-line hedge against the failure that would otherwise be silent — billing
+    one-line hedge against the failure that would otherwise be silent - billing
     a cache read at full price looks exactly like caching not working.
     """
     u = usage or {}
@@ -1106,15 +874,15 @@ def _log_usage(
 ) -> None:
     """Attribute a proxied request to its user in the usage log (best-effort).
 
-    Never raises — usage accounting must not break a request that already
+    Never raises - usage accounting must not break a request that already
     succeeded. `usage` is an OpenAI-style token block: for non-streaming calls
     it's the provider's; for streams it's either the provider's trailing
     include_usage chunk or a locally estimated one (tokens_estimated=True).
 
     `profile` is the full prompt profile that chose the model, recorded alongside
     the lossy (domain, complexity) summary. It is what lets a later profiling
-    change be judged against traffic that really happened — see
-    profile_audit.py — so a routing change can be evaluated on its effect rather
+    change be judged against traffic that really happened - see
+    profile_audit.py - so a routing change can be evaluated on its effect rather
     than on how its score diff reads.
 
     `classifier` is which profiler produced it, stored for the same reason it is
@@ -1125,7 +893,7 @@ def _log_usage(
     `started` is a time.monotonic() stamp taken just before the provider call, so
     the recorded latency is the dispatch and nothing else. Passed in rather than
     measured here because for a stream the call isn't over until the last chunk
-    lands, and this runs at that point — which is what makes
+    lands, and this runs at that point - which is what makes
     completion_tokens/latency the model's real delivered throughput.
 
     `tools_offered` / `tool_calls` are the sample behind observed_tool_health. A
@@ -1186,11 +954,11 @@ def _log_usage(
         )
     if tools_offered and not tool_calls and _leaks_tool_call(content):
         # Proof, not a statistic: it just wrote a call the client cannot run. Say
-        # so now rather than waiting for the health average to sink — and keep the
+        # so now rather than waiting for the health average to sink - and keep the
         # text, which is this model's leak format.
         try:
             cr.set_tool_probe(routed_model, "text", content[-300:])
-        except Exception:  # noqa: BLE001 — best-effort
+        except Exception:  # noqa: BLE001 - best-effort
             pass
     try:
         cr.record_usage(
@@ -1240,13 +1008,13 @@ def _headers(api_key: str) -> dict[str, str]:
 
 @proxy_router.get("/v1/models")
 def list_models(request: Request):
-    """The model names a client may send — the routing modes, not the catalog.
+    """The model names a client may send - the routing modes, not the catalog.
 
     An editor that only speaks OpenAI (Cursor, Continue, Zed, aider) asks here
     before it will let you pick anything, and a 404 reads as a broken endpoint.
     But listing the catalog would be a lie: `model` in a completions body never
     selects a model, it is overwritten with the router's pick. So this lists
-    exactly what a caller can decide — the modes, plus one `smart-<vendor>` per
+    exactly what a caller can decide - the modes, plus one `smart-<vendor>` per
     vendor present, since a pin the dropdown doesn't offer is a pin nobody finds.
     Derived from the catalog rather than hardcoded so syncing a new provider
     surfaces its vendors without a deploy. /api/models still serves the real
@@ -1284,7 +1052,7 @@ def _enrich_with_gbrain_context(
     Args:
         messages: Incoming message list from the client
         prompt_text: Extracted last user message for context retrieval
-        source_id: GBrain source to search — "" for the shared/default brain
+        source_id: GBrain source to search - "" for the shared/default brain
             (admin, open-mode), a per-user slug otherwise. See
             gbrain_client.source_id_for_user(). A source with nothing written
             to it yet simply returns no results, same as an empty brain.
@@ -1346,15 +1114,15 @@ def _schedule_gbrain_save_back(
 ) -> None:
     """Fire-and-forget: remember this Q&A exchange in the caller's GBrain source.
 
-    Runs after the response has already been sent to the client — nothing here
+    Runs after the response has already been sent to the client - nothing here
     may affect the reply or its latency, so failures are logged and swallowed,
     never raised. `ensure_source` is called first because a per-user source
     doesn't exist until something writes to it, and `remember` does not
     auto-create one (verified against a live instance; see
     docs/gbrain-deployment.md). Skipped entirely for empty exchanges (nothing
     worth remembering) and for the shared/default source (`source_id == ""`):
-    the admin/open-mode brain already holds curated project docs — see
-    docs/gbrain-deployment.md — and auto-saving every chat turn into that same
+    the admin/open-mode brain already holds curated project docs - see
+    docs/gbrain-deployment.md - and auto-saving every chat turn into that same
     space would pollute retrieval for everyone sharing it, unlike a per-user
     source where the exchange only ever surfaces back to its own owner.
     """
@@ -1375,7 +1143,7 @@ def _schedule_gbrain_save_back(
                 source_id,
                 f"smart-ai-router chat ({user})" if user else "smart-ai-router chat",
             )
-        except Exception as e:  # noqa: BLE001 — best-effort, never surfaces to the caller
+        except Exception as e:  # noqa: BLE001 - best-effort, never surfaces to the caller
             print(f"[proxy] gbrain save-back failed: {e}", file=sys.stderr, flush=True)
 
     asyncio.create_task(_run())
@@ -1416,8 +1184,8 @@ async def chat_completions(request: Request):
     # (read/write/bash over its per-user workspace). Signaled by a non-standard
     # `agent` flag in the body; stripped before forwarding so providers never
     # see it. The flag is tri-state:
-    #   True / False  — explicit opt-in / opt-out (honored as given)
-    #   "auto" / absent — let the classifier decide (default)
+    #   True / False  - explicit opt-in / opt-out (honored as given)
+    #   "auto" / absent - let the classifier decide (default)
     # Resolved to a concrete bool below, once prompt text and scope are known.
     agent_flag = body.pop("agent", "auto")
 
@@ -1435,26 +1203,41 @@ async def chat_completions(request: Request):
         raise HTTPException(status_code=404, detail=str(exc))
     body = {**body, "messages": messages}
 
-    # 1. Profile the prompt — which fields it needs and how deep into each (see
+    # 1. Profile the prompt - which fields it needs and how deep into each (see
     # taxonomy.py). The two-speed LLM classifier is primary, escalating to a
     # stronger profiler only for consequential prompts; the deterministic keyword
     # classifier is the fallback whenever the LLM path is disabled or fails
     # (network error, timeout, malformed output). Profiling never blocks or fails
     # the request.
     prompt_text = _extract_prompt(messages)
-    # What routes is the conversation's demand, not this turn's word count — see
+    # What routes is the conversation's demand, not this turn's word count - see
     # _classify_text. GBrain keeps reading `prompt_text`, since retrieval and
     # save-back are about the question the user actually asked.
     classification_started = time.monotonic() if routing_shadow or shadow else None
     classify_text = _classify_text(messages)
+    # A bare "continue"/"ok" re-uses the profile that routed the previous turn of
+    # this conversation instead of paying for triage again - see profile_cache.py.
+    use_profile_cache = _settings.get_bool("classifier_followup_cache")
+    cache_client_tools = bool(body.get("tools"))
+    cache_has_image = contains_image(messages)
+    cached = (
+        _profile_cache.lookup(
+            user, messages, client_tools=cache_client_tools, has_image=cache_has_image
+        )
+        if use_profile_cache and prompt_text
+        else None
+    )
     if not prompt_text:
         profile = PromptProfile(domains=(DomainNeed("general_knowledge", "surface"),))
         classifier_used = "default"
+    elif cached is not None:
+        profile = cached.profile
+        classifier_used = cached.classifier + _profile_cache.CACHE_LABEL_SUFFIX
     else:
         # Classification is billable work the user didn't ask for by name, so the
         # calls it makes are collected and logged as overhead rows against this
         # request's identity. Recorded after the fact rather than inside the
-        # classifier so the classifier stays store-free — see overhead.py.
+        # classifier so the classifier stays store-free - see overhead.py.
         with _overhead.collect() as overhead_calls:
             chain_result = await classify_profile_two_speed(
                 classify_text,
@@ -1482,6 +1265,22 @@ async def chat_completions(request: Request):
         if classification_started is not None
         else 0
     )
+    # Remember LLM-produced profiles (fresh or reused) for the next turn. Keyword
+    # and default profiles are not cached, so a transient classifier outage
+    # doesn't pin the rest of the conversation to the fallback's cruder profile.
+    if (
+        use_profile_cache
+        and prompt_text
+        and classifier_used not in ("keyword", "default")
+    ):
+        _profile_cache.store(
+            user,
+            messages,
+            profile,
+            classifier_used,
+            client_tools=cache_client_tools,
+            has_image=cache_has_image,
+        )
 
     # Legacy labels for the usage log, the X- headers, and the dashboard. Always
     # derived from the profile that actually routed, so the two can't disagree.
@@ -1501,7 +1300,7 @@ async def chat_completions(request: Request):
     # Capability guard: if the request needs vision but no reachable model
     # (within this key's scope) accepts images, fail clearly rather than
     # silently dropping the image and returning a confused answer. This is the
-    # locked no-vision-model behavior — better than claudish's silent strip.
+    # locked no-vision-model behavior - better than claudish's silent strip.
     if needs_vision and not cr.capabilities(scope=scope).vision:
         raise HTTPException(
             status_code=422,
@@ -1521,11 +1320,11 @@ async def chat_completions(request: Request):
     #                      (wants a file produced / filesystem work), a
     #                      tool-capable model is in scope, AND the caller sent no
     #                      tools of its own. Otherwise fall back silently to
-    #                      plain chat — auto must never lock a user out or
+    #                      plain chat - auto must never lock a user out or
     #                      needlessly escalate a plain question.
     #
     # That last condition is the one that isn't obvious. A client that supplies
-    # `tools` runs its own tool loop by definition — a coding agent (Claude Code
+    # `tools` runs its own tool loop by definition - a coding agent (Claude Code
     # through claudish, Codex, anything speaking the OpenAI tool protocol) sends
     # its editor, shell and search tools expecting `tool_calls` back to execute
     # itself. Its prompts are maximally actionable, so "auto" fired on every one
@@ -1542,7 +1341,7 @@ async def chat_completions(request: Request):
     # stranger is never quietly answered as if it had worked.
     is_anon = getattr(request.state, "is_anon", False)
     # A self-issued key is a stranger who clicked a button, not someone the
-    # operator decided to trust, so the same refusal applies — and here it is the
+    # operator decided to trust, so the same refusal applies - and here it is the
     # load-bearing one. Handing a public shell to anyone who can complete a POST
     # would be worse than anonymous chat, not better, because the key also works
     # from outside the browser.
@@ -1599,7 +1398,7 @@ async def chat_completions(request: Request):
     # not a dropped param for the same reason vision is: a model that ignores the
     # schema answers the prompt in prose, the caller's parse finds nothing, and
     # nothing anywhere reports an error. Filtering the pick is the only place the
-    # requirement can be met — see ModelSpec.structured_outputs.
+    # requirement can be met - see ModelSpec.structured_outputs.
     _rf = body.get("response_format")
     needs_structured = isinstance(_rf, dict) and _rf.get("type") == "json_schema"
     if getattr(request.state, "responses_api", False):
@@ -1651,7 +1450,7 @@ async def chat_completions(request: Request):
         scope=scope,
         agent_mode=agent_mode or is_orchestrator,
     )
-    # A named challenger takes its share of orchestrator traffic — but only if it
+    # A named challenger takes its share of orchestrator traffic - but only if it
     # would have been picked on the merits. Routed through the same select_from as
     # the pool, so scope, the tool/vision/structured requirements, the context
     # ceiling and the profile's own bar all apply unchanged: a canary that isn't
@@ -1855,7 +1654,7 @@ async def chat_completions(request: Request):
                 error_kind=type(exc).__name__,
             )
 
-    # Worker path escalated to Claude — no cheaper model cleared the quality bar.
+    # Worker path escalated to Claude - no cheaper model cleared the quality bar.
     # Claude is the most expensive tier, so surface a note to the user.
     # A pinned request is excluded for the same reason orchestrator mode is: the
     # caller named the vendor, so "this cost you Claude money" is not news.
@@ -1874,7 +1673,7 @@ async def chat_completions(request: Request):
 
     # …but only a *human* reader. A client that ships its own tool definitions is
     # a program driving a tool loop, and prose injected into the assistant turn
-    # derails it — mid-loop it reads as the model's answer, and because it becomes
+    # derails it - mid-loop it reads as the model's answer, and because it becomes
     # conversation history the client re-sends it on every later turn, so one note
     # is billed for the rest of the session. Orchestrator mode is always such a
     # client. The response headers still report the truth either way, which is
@@ -1935,7 +1734,7 @@ async def chat_completions(request: Request):
     # Enrich with GBrain context (personal knowledge retrieval-augmented generation).
     # This injects relevant knowledge from the user's brain before routing to the LLM.
     # Best-effort; if retrieval fails, proceeds normally. Scoped to this caller's
-    # own GBrain source — see source_id_for_user() — so one user's chats never
+    # own GBrain source - see source_id_for_user() - so one user's chats never
     # surface another's private knowledge.
     gbrain_source = source_id_for_user(user) if use_memory else ""
     if use_memory:
@@ -1949,14 +1748,14 @@ async def chat_completions(request: Request):
     if search_plugin:
         forward_body["plugins"] = search_plugin
     # Apply a generous output-token default when the caller omits one, so
-    # reasoning models have budget for thinking + answer instead of truncating —
+    # reasoning models have budget for thinking + answer instead of truncating -
     # and a document-sized one when the profile says the answer is a document.
     if not forward_body.get("max_tokens"):
         forward_body["max_tokens"] = _output_budget(profile, routed_spec)
     # A caller who *named* a max_tokens gets clamped to the pick's ceiling too:
     # `_output_budget` only clamps the number it computed itself, so a client
     # sizing its request for the model it thinks it's talking to could still ask
-    # for more than the routed model can emit — which several providers reject
+    # for more than the routed model can emit - which several providers reject
     # outright rather than truncate (see ModelSpec.max_output). 0 = the catalog
     # didn't say, so send it unclamped.
     model_ceiling = int(getattr(routed_spec, "max_output", 0) or 0)
@@ -1964,17 +1763,17 @@ async def chat_completions(request: Request):
         asked_output = int(forward_body["max_tokens"])
     except (TypeError, ValueError):
         # Not a number at all. Nothing to clamp, and inventing one would hide a
-        # malformed body — leave it for the provider to reject.
+        # malformed body - leave it for the provider to reject.
         asked_output = 0
     if model_ceiling and asked_output:
         forward_body["max_tokens"] = min(asked_output, model_ceiling)
     # Prompt + output must fit the context window too, and several providers
     # reject the sum rather than truncate. The route already guaranteed the
     # *injected* budget fits (router._select reserves it), so only a caller
-    # who named a bigger one can still arrive here oversized — clamp that ask
-    # to the room actually left. Estimated from the body as it will be sent —
+    # who named a bigger one can still arrive here oversized - clamp that ask
+    # to the room actually left. Estimated from the body as it will be sent -
     # system notes and GBrain context included, unlike the pre-routing
-    # estimate the route saw — and applied to the value already in the body so
+    # estimate the route saw - and applied to the value already in the body so
     # the model-ceiling clamp above is never undone by a wider window.
     if asked_output and routed_spec is not None:
         ctx_k = int(getattr(routed_spec, "ctx_k", 0) or 0)
@@ -1982,13 +1781,13 @@ async def chat_completions(request: Request):
             final_est = _estimate_request_tokens(
                 forward_body.get("messages") or [], forward_body.get("tools")
             )
-            # Same +10% error bar as the router's eligibility check — an
+            # Same +10% error bar as the router's eligibility check - an
             # optimistic room here is the same provider 400 one door over.
             room = ctx_k * 1000 - final_est * 11 // 10
             if room < int(forward_body["max_tokens"] or 0):
                 forward_body["max_tokens"] = max(1, room)
-    # Callers the operator never vetted — anonymous visitors and self-issued keys
-    # — get a hard output ceiling, applied after the default and over anything they
+    # Callers the operator never vetted - anonymous visitors and self-issued keys
+    # - get a hard output ceiling, applied after the default and over anything they
     # asked for. This is what bounds the damage while the spend cap is blind: a
     # call's cost isn't known until it returns, so the protection has to be a limit
     # on how expensive one call can possibly be.
@@ -2002,7 +1801,7 @@ async def chat_completions(request: Request):
             int(forward_body["max_tokens"] or output_cap), output_cap
         )
     # Last thing done to the body, because the breakpoints have to land on the
-    # messages actually sent — including the system notes prepended above, which
+    # messages actually sent - including the system notes prepended above, which
     # sit at the front of the prefix and belong inside the cached region.
     cache_breakpoints = _inject_cache_breakpoints(
         forward_body, routed_model, est_tokens, loops=agent_mode
@@ -2010,53 +1809,34 @@ async def chat_completions(request: Request):
     url = f"{base_url}/chat/completions"
     # Turn capture: a sampled copy of the operator's own tool-bearing turns, so a
     # candidate model can be judged on traffic that really happened rather than a
-    # corpus written by hand. Decided once, here — the sampling coin is flipped
-    # per request, not per code path — and only for requests that still carry
+    # corpus written by hand. Decided once, here - the sampling coin is flipped
+    # per request, not per code path - and only for requests that still carry
     # tools after _drop_unsupported, since a turn with no tools cannot exercise a
     # tool loop and would only put ordinary chat on disk. See capture.py.
     capture_lane = "orchestrator" if is_orchestrator else "worker"
     capture_this = bool(forward_body.get("tools")) and _capture.wanted(user)
-    routing_headers = {
-        "X-Smart-Router-Memory": memory_mode,
-        "X-Routed-Model": routed_model,
-        "X-Domain": domain,
-        "X-Complexity": complexity,
-        "X-Escalated": "true" if escalated else "false",
-        "X-Classifier": classifier_used,
-        "X-User": getattr(request.state, "user", "") or "",
-        "X-Prompt-Profile": _header_safe(profile.describe()),
-        # The ceiling this reply had to fit in. Reported so a truncated answer can
-        # say *what* cut it off: "the model was terse" and "the model was stopped
-        # at 1024 tokens" look identical on screen, and only one of them is
-        # something the reader can do anything about.
-        "X-Output-Limit": str(forward_body.get("max_tokens") or 0),
-        # Whether this answer was checked against the live web. Reported for every
-        # request, not just searched ones: "searched and found nothing newer" and
-        # "answered from 2024 training data" read identically on screen, and the
-        # reader's trust in a date-sensitive fact should differ between them.
-        "X-Web-Search": "true" if search_plugin else "false",
-        # Params the pick couldn't take, so a client can see why the knob it set
-        # did nothing. Silence here is the whole failure mode being fixed: the
-        # caller tuned a model it never learns the name of.
-        "X-Dropped-Params": ",".join(dropped_params),
-        # How many cache breakpoints this request was marked with. 0 is the
-        # common, correct answer (a local model, a first turn, a short prompt) —
-        # it's the *always* 0 that was the bug, and only a per-request number
-        # distinguishes those.
-        "X-Cache-Breakpoints": str(cache_breakpoints),
-    }
-    routing_headers["X-Routing-Why"] = _header_safe(decision.explain())
-    routing_headers["X-Qualified"] = "false" if underqualified else "true"
-    # Only present when it fired: a client comparing two runs shouldn't have to
-    # know the header exists to read "false" from it, and X-Routed-Model already
-    # names the model either way.
-    if canary_used:
-        routing_headers["X-Canary"] = "true"
+    routing_headers = build_routing_headers(
+        memory_mode=memory_mode,
+        routed_model=routed_model,
+        domain=domain,
+        complexity=complexity,
+        escalated=escalated,
+        classifier_used=classifier_used,
+        user=user,
+        profile=profile,
+        output_limit=forward_body.get("max_tokens") or 0,
+        search_plugin_present=bool(search_plugin),
+        dropped_params=dropped_params,
+        cache_breakpoints=cache_breakpoints,
+        routing_decision_explanation=decision.explain(),
+        underqualified=underqualified,
+        canary_used=canary_used,
+    )
 
     if underqualified:
         _ESCALATION_NOTE = (
             f"> _[smart-ai-router] This request looks like **{profile.describe()}**, "
-            f"and no available model clears that bar — {decision.explain()}. "
+            f"and no available model clears that bar - {decision.explain()}. "
             f"It was sent to {routed_model}, the closest available. Treat "
             f"specifics (citations, standards, figures) as unverified._\n\n"
         )
@@ -2064,16 +1844,16 @@ async def chat_completions(request: Request):
         _ESCALATION_NOTE = (
             f"> _[smart-ai-router] This request looks like **{profile.describe()}**, "
             f"which exceeded the capability of every available lower-cost model, "
-            f"so it was escalated to {routed_model} — the most capable (and most "
+            f"so it was escalated to {routed_model} - the most capable (and most "
             f"expensive) tier. Escalation happens only when necessary._\n\n"
         )
 
     # Generous timeout: reasoning models can take minutes to first token.
-    # connect short, read/write/pool long — the read budget covers slow
+    # connect short, read/write/pool long - the read budget covers slow
     # time-to-first-token and long generations.
     _timeout = httpx.Timeout(connect=10.0, read=600.0, write=60.0, pool=600.0)
 
-    # Everything above is ours — classification, routing, body rewriting — and
+    # Everything above is ours - classification, routing, body rewriting - and
     # none of it belongs in a figure meant to describe how fast the *model* is.
     # So the clock starts here, at the last line before any of the three dispatch
     # paths below.
@@ -2312,7 +2092,7 @@ async def chat_completions(request: Request):
                         tool_calls=scanner.tool_calls(),
                         content_len=scanner.content_len,
                     )
-                # Save this exchange back into the caller's own GBrain source —
+                # Save this exchange back into the caller's own GBrain source -
                 # only for a whole reply, same reasoning as capture above (a
                 # partial answer isn't worth remembering as fact).
                 if use_memory and drained and status < 400:
@@ -2427,7 +2207,7 @@ async def chat_completions(request: Request):
 
             if resp.status_code >= 400:
                 # The detail goes back to the caller, but the caller is often a
-                # program that drops it — and the router's own logs were silent on
+                # program that drops it - and the router's own logs were silent on
                 # exactly this line while six provider 400s went undiagnosable
                 # (2026-10-03). _fail_over prints the body, so the server.err log
                 # alone explains a failed dispatch.

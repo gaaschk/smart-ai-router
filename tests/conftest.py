@@ -2,6 +2,7 @@
 
 import pytest
 
+from smart_ai_router import profile_cache as _profile_cache
 from smart_ai_router import settings as _settings
 
 
@@ -16,5 +17,7 @@ def _reset_settings_store():
     binds its own store.
     """
     _settings.bind_store(None)
+    _profile_cache.reset()
     yield
     _settings.bind_store(None)
+    _profile_cache.reset()
