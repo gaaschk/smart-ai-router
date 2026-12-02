@@ -31,6 +31,7 @@ from __future__ import annotations
 import asyncio
 import datetime as _dt
 import json
+import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -344,26 +345,55 @@ async def classify_profile_llm(
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else None
     url = f"{base_url.rstrip('/')}/chat/completions"
     started = time.monotonic()
+    outcome = "transport_error"
+    timing: dict[str, int] = {}
     try:
         async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
             resp = await client.post(url, json=payload, headers=headers)
+        received = time.monotonic()
+        timing["http_ms"] = round((received - started) * 1000)
+        timing["status"] = resp.status_code
         if resp.status_code >= 400:
+            outcome = "http_error"
             return None
+        outcome = "invalid_response"
         data = resp.json()
         content = data["choices"][0]["message"]["content"]
+        usage = data.get("usage")
+        if isinstance(usage, dict):
+            for key in ("prompt_tokens", "completion_tokens"):
+                value = usage.get(key)
+                if type(value) is int and value >= 0:
+                    timing[key] = value
+        # Count successful provider responses even when the resulting profile is unusable.
+        _overhead.note(kind, model=mdl, usage=usage, latency_ms=timing["http_ms"])
+        profile = _parse_profile(content)
+        outcome = "ok" if profile is not None else "invalid_profile"
+        timing["processing_ms"] = round((time.monotonic() - received) * 1000)
+        return profile
+    except httpx.TimeoutException:
+        outcome = "transport_timeout"
+        return None
     except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError):
         return None
-    # Billed whether or not the reply parses, so it is noted before the parse.
-    # Timed for a separate reason: this call is in front of every request, so its
-    # latency is added to every reply, and a pinned local model that has been
-    # evicted from memory pays a cold load here that no other measurement sees.
-    _overhead.note(
-        kind,
-        model=mdl,
-        usage=data.get("usage"),
-        latency_ms=int((time.monotonic() - started) * 1000),
-    )
-    return _parse_profile(content)
+    except asyncio.CancelledError:
+        outcome = "cancelled"
+        raise
+    finally:
+        # The OpenAI-compatible response doesn't expose Ollama's internal load/prefill/decode split.
+        logging.getLogger("uvicorn.error").info(
+            "[classifier_attempt] %s",
+            json.dumps(
+                {
+                    "model": mdl,
+                    "kind": kind,
+                    "outcome": outcome,
+                    "elapsed_ms": round((time.monotonic() - started) * 1000),
+                    **timing,
+                },
+                separators=(",", ":"),
+            ),
+        )
 
 
 async def _profile_before(

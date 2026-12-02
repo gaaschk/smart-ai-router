@@ -726,3 +726,31 @@ def test_parent_cancellation_is_not_swallowed_by_classifier_budget(monkeypatch):
         raise AssertionError("Parent cancellation was not propagated")
 
     asyncio.run(exercise())
+
+
+def test_classifier_attempt_logs_timing_without_inputs(monkeypatch, caplog):
+    import logging
+
+    _mock_reply(monkeypatch, "secret-response-body", {})
+    with caplog.at_level(logging.INFO, logger="uvicorn.error"):
+        result = asyncio.run(
+            classify_profile_llm(
+                "secret-prompt",
+                base_url="http://localhost:11434/v1",
+                model="test-model",
+                api_key="secret-api-key",
+            )
+        )
+    assert result is None
+    line = next(
+        r.message
+        for r in caplog.records
+        if r.message.startswith("[classifier_attempt] ")
+    )
+    event = json.loads(line.split(" ", 1)[1])
+    assert event["model"] == "test-model"
+    assert event["outcome"] == "invalid_profile"
+    assert event["status"] == 200
+    assert event["http_ms"] >= 0
+    assert event["processing_ms"] >= 0
+    assert "secret-" not in line
