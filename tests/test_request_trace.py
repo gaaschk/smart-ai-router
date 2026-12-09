@@ -50,4 +50,5 @@ def test_disconnect_seen_while_upstream_pending(capsys):
     assert any(e["event"] == "client_disconnect" for e in events)
     end = next(e for e in events if e["event"] == "upstream_end")
     assert end["outcome"] == "cancelled" and end["client_disconnected"]
+    assert end["provider"] == "openrouter" and end["model"] == "fixture"
     assert events[-1]["outcome"] == "client_disconnected"

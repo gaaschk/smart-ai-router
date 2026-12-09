@@ -8,8 +8,13 @@ import sys
 import time
 from uuid import uuid4
 
+from smart_ai_router.circuit_breaker import provider_for
+
 
 _HEADER = b"x-request-id"
+_UPSTREAM_HEADERS = (b"x-smart-router-upstream-provider", b"x-smart-router-upstream-model",
+                     b"x-smart-router-upstream-status")
+_MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+~-]{0,199}\Z")
 _ID = re.compile(
     rb"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z"
 )
@@ -21,6 +26,7 @@ class RequestTrace:
         self.started = time.monotonic()
         self.attempts = 0
         self.disconnect_seen = False
+        self.last_chat_provider_reply = None
 
     def log(self, event, **fields):
         record = {
@@ -54,13 +60,18 @@ class TracedUpstream:
     @asynccontextmanager
     async def attempt(self):
         self.trace.attempts += 1
-        fields = {"attempt": self.trace.attempts, "model": self.model}
+        fields = {"attempt": self.trace.attempts, "model": self.model,
+                  "provider": provider_for(self.model)}
         started = time.monotonic()
         self.trace.log("upstream_start", **fields)
         result = {"outcome": "completed"}
 
         def received(response, event):
             result["status"] = response.status_code
+            if event == "upstream_response":
+                # A real non-stream provider response, not a selection or local rejection.
+                self.trace.last_chat_provider_reply = (
+                    fields["provider"], self.model, response.status_code)
             if response.status_code >= 400:
                 result["outcome"] = "upstream_http_error"
             self.trace.log(
@@ -167,12 +178,18 @@ class RequestTraceMiddleware:
                 headers = [
                     (k, v)
                     for k, v in message.get("headers", [])
-                    if k.lower() != _HEADER
+                    if k.lower() not in (_HEADER, *_UPSTREAM_HEADERS)
                 ]
-                message = {
-                    **message,
-                    "headers": headers + [(_HEADER, request_id.encode("ascii"))],
-                }
+                headers.append((_HEADER, request_id.encode("ascii")))
+                # These names report the last actual provider reply, even if
+                # the HTTP response is an error or a local failure follows it.
+                if scope["path"] == "/v1/chat/completions" and trace.last_chat_provider_reply:
+                    provider, model, upstream_status = trace.last_chat_provider_reply
+                    if _MODEL_ID.fullmatch(model):
+                        headers.extend(zip(_UPSTREAM_HEADERS,
+                                           (provider.encode("ascii"), model.encode("ascii"),
+                                            str(upstream_status).encode("ascii"))))
+                message = {**message, "headers": headers}
                 trace.log("response_headers", status=status)
             try:
                 await send(message)
