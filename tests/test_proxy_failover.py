@@ -124,6 +124,9 @@ def test_refused_model_fails_over_and_is_recorded(monkeypatch):
     c = _client(monkeypatch)
     r = _chat(c, stream=False)
     assert r.status_code == 200
+    assert r.headers["X-Smart-Router-Upstream-Provider"] == "openrouter"
+    assert r.headers["X-Smart-Router-Upstream-Model"] == "openrouter/dear-coder"
+    assert r.headers["X-Smart-Router-Upstream-Status"] == "200"
     assert c.sent == ["cheap-coder", "dear-coder"]
     (f,) = _failures(c)
     assert (f["model"], f["status"], f["detail"], f["failed_over_to"]) == (
@@ -157,6 +160,21 @@ def test_failover_off_returns_the_provider_error(monkeypatch):
     r = _chat(c, stream=False)
     assert r.status_code == 403
     assert len(_failures(c)) == 1 and _failures(c)[0]["failed_over_to"] == ""
+
+
+def test_payment_required_reports_last_actual_provider_attempt(monkeypatch):
+    class Refusal:
+        async def post(self, url, **kwargs):
+            return httpx.Response(402, text="synthetic private upstream detail")
+
+    c = _client(monkeypatch)
+    monkeypatch.setattr(httpx.AsyncClient, "post", Refusal.post)
+    r = _chat(c, stream=False)
+    assert r.status_code == 402
+    assert r.headers["X-Smart-Router-Upstream-Provider"] == "openrouter"
+    assert r.headers["X-Smart-Router-Upstream-Model"] == "openrouter/dear-coder"
+    assert r.headers["X-Smart-Router-Upstream-Status"] == "402"
+    assert "synthetic private upstream detail" not in str(r.headers)
 
 
 def test_failures_are_readable_over_the_api(monkeypatch):
