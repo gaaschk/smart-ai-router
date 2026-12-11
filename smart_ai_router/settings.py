@@ -863,7 +863,7 @@ SPECS: tuple[SettingSpec, ...] = (
         "outcomes (rejects plus move-ons) in that request type; below that it is "
         "unproven and exempt, so new models are never shut out before they have "
         "had a fair trial.",
-        validate=_reject_negative,
+        validate=_reject_outside_percent,
     ),
     SettingSpec(
         key="reject_min_outcomes",
@@ -900,7 +900,7 @@ SPECS: tuple[SettingSpec, ...] = (
         help="Share of requests sent to a cheaper, still-unproven model so it can "
         "earn outcomes and a reject rate. 0 turns exploration off. Exploration "
         "never happens on high-stakes requests, whatever this is set to.",
-        validate=_reject_negative,
+        validate=_reject_outside_percent,
     ),
     SettingSpec(
         key="explore_margin",

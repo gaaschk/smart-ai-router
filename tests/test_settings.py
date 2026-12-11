@@ -137,6 +137,16 @@ def test_numeric_specs_reject_negatives():
     assert _settings.normalize("public_max_tier", 0) == "0"
 
 
+def test_reject_percentages_must_be_0_to_100():
+    _bound_router()
+    for key in ("max_reject_rate", "explore_percent"):
+        for bad in (-1, 101):
+            with pytest.raises(ValueError):
+                _settings.normalize(key, bad)
+        assert _settings.normalize(key, 100) == "100"
+        assert _settings.normalize(key, 0) == "0"
+
+
 def test_apply_requires_bound_store():
     _settings.bind_store(None)
     with pytest.raises(RuntimeError):
