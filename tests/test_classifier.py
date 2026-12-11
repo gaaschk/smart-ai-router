@@ -197,7 +197,8 @@ def test_keyword_fallback_never_profiles_past_practitioner():
     as "hard" → specialist on every cue field, which with the stacked bumps left
     only frontier models qualified. On the mini (Dec 2026) keyword-classified
     turns cost $151.90 in 14 days vs $6.85 for a similar number of LLM ones.
-    It still names the fields and stakes, so a regulatory prompt keeps a law bar.
+    It still names the law field, while a coding prompt that mentions compliance is
+    not a high-stakes decision.
     """
     from smart_ai_router.classifier import classify_profile
     from smart_ai_router.taxonomy import DEPTH_RANK
@@ -211,7 +212,7 @@ def test_keyword_fallback_never_profiles_past_practitioner():
         DEPTH_RANK[d.depth] <= DEPTH_RANK["practitioner"] for d in profile.domains
     )
     assert "law_regulatory" in {d.field for d in profile.domains}
-    assert profile.stakes == "high"
+    assert profile.stakes != "high"
 
 
 def test_keyword_stakes_ignore_secondary_topic_fields():
