@@ -726,3 +726,9 @@ def test_parent_cancellation_is_not_swallowed_by_classifier_budget(monkeypatch):
         raise AssertionError("Parent cancellation was not propagated")
 
     asyncio.run(exercise())
+
+
+def test_rubric_says_stakes_is_about_the_decision_not_the_topic():
+    text = _system_prompt()
+    assert "loan-servicing" in text
+    assert "not the topic" in text

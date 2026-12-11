@@ -127,10 +127,11 @@ def test_a_first_turn_classifies_exactly_as_before():
     assert _classify_text(convo) == _PLAN == _extract_prompt(convo)
 
 
-def test_a_long_first_turn_is_not_truncated():
-    # The budget governs added context, not the caller's own message — cutting
-    # that would be a silent regression in what a single prompt is judged on.
-    long_prompt = "x" * 50_000
+def test_a_long_first_turn_under_the_cap_is_not_truncated():
+    # The context budget governs added context, not the caller's own message.
+    # Only the separate hard cap (see the last test) cuts it: past that, whole
+    # meant a triage timeout and a keyword profile, which is judged on less.
+    long_prompt = "x" * 10_000
     convo = _convo(("user", long_prompt))
     assert _classify_text(convo) == long_prompt
 
@@ -185,3 +186,22 @@ def test_content_parts_are_read_like_plain_strings():
     ]
     text = _classify_text(convo)
     assert "architecture" in text and text.endswith("you do it")
+
+
+# ── A huge newest message must not time out triage ────────────────────────────
+
+
+def test_a_huge_newest_message_is_capped_head_and_tail():
+    """Measured on the mini, 2026-12-08: newest messages of 20-31k tokens went to
+    the local triage model whole, took ~40s at ~750 tok/s prompt eval, blew the
+    20s timeout, and fell back to the keyword classifier — which profiled them
+    specialist-everything and sent them to frontier models (96% of 14-day spend).
+    """
+    from smart_ai_router.api.proxy import _CLASSIFY_LAST_MAX_CHARS
+
+    huge = "ASK-AT-START " + "x" * 200_000 + " ASK-AT-END"
+    text = _classify_text(_convo(("user", huge)))
+    assert len(text) <= _CLASSIFY_LAST_MAX_CHARS + 100
+    assert text.startswith("ASK-AT-START") and text.endswith("ASK-AT-END")
+    with_context = _classify_text(_convo(("user", _PLAN), ("user", huge)))
+    assert with_context.endswith("ASK-AT-END") and _PLAN in with_context

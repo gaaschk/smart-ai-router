@@ -476,6 +476,11 @@ _CLASSIFY_CONTEXT_HEADING = (
     "# Earlier in this conversation (context only, do not profile this)"
 )
 _CLASSIFY_REQUEST_HEADING = "# The request to profile"
+# Newest message cap for triage: ~4k tokens, a few seconds on the local model.
+# Uncapped, 20-31k-token pastes timed out triage on 2026-12-08 and fell back to
+# the keyword classifier, which over-profiles and routes to frontier models.
+# ponytail: fixed head+tail cut; make it a UI setting if anyone needs to tune it.
+_CLASSIFY_LAST_MAX_CHARS = 12_000
 
 
 def _message_text(msg: dict) -> str:
@@ -533,11 +538,16 @@ def _classify_text(messages: list[dict]) -> str:
 
     Budgeted, because triage sits in front of every request and its latency is
     added to every reply - an unbounded conversation would put the whole history
-    through a local 8B on every turn. The last message is always included in full,
+    through a local 8B on every turn. The last message is included whole up to
+    _CLASSIFY_LAST_MAX_CHARS (head and tail past that),
     and with no earlier turns to add the text is returned bare, so a first turn
     classifies byte-for-byte as it did before.
     """
     last = _extract_prompt(messages)
+    if len(last) > _CLASSIFY_LAST_MAX_CHARS:
+        # The ask sits at the start or end of a big paste, rarely the middle.
+        half = _CLASSIFY_LAST_MAX_CHARS // 2
+        last = f"{last[:half]}\n[…]\n{last[-half:]}"
     budget = max(0, _settings.get_int("classifier_context_chars"))
     if not last or not budget:
         return last

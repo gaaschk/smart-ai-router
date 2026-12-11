@@ -190,3 +190,46 @@ def test_profile_depth_is_never_below_practitioner_for_professional_fields():
     profile = classify_profile("patient dosage?")
     med = next(n for n in profile.domains if n.field == "medicine_health")
     assert med.depth in {"practitioner", "specialist", "frontier"}
+
+
+def test_keyword_fallback_never_profiles_past_practitioner():
+    """The keyword classifier can't judge depth: any prompt over 800 chars read
+    as "hard" → specialist on every cue field, which with the stacked bumps left
+    only frontier models qualified. On the mini (Dec 2026) keyword-classified
+    turns cost $151.90 in 14 days vs $6.85 for a similar number of LLM ones.
+    It still names the law field, while a coding prompt that mentions compliance is
+    not a high-stakes decision.
+    """
+    from smart_ai_router.classifier import classify_profile
+    from smart_ai_router.taxonomy import DEPTH_RANK
+
+    prompt = (
+        "Refactor this service and cite the relevant GDPR regulation sections "
+        "for compliance; prove the migration is correct. " + "def f(): pass\n" * 200
+    )
+    profile = classify_profile(prompt)
+    assert all(
+        DEPTH_RANK[d.depth] <= DEPTH_RANK["practitioner"] for d in profile.domains
+    )
+    assert "law_regulatory" in {d.field for d in profile.domains}
+    assert profile.stakes != "high"
+
+
+def test_keyword_stakes_ignore_secondary_topic_fields():
+    from smart_ai_router.classifier import classify_profile
+
+    p = classify_profile(
+        "Write the Python function and class for our loan servicing system: amortization "
+        "schedules, escrow, and GDPR compliance logging for borrower records."
+    )
+    assert p.primary_field() == "software_engineering"
+    assert p.stakes != "high"
+
+
+def test_keyword_stakes_high_when_the_prompt_is_mainly_legal():
+    from smart_ai_router.classifier import classify_profile
+
+    p = classify_profile(
+        "Is my landlord liable under state statute for keeping my deposit?"
+    )
+    assert p.stakes == "high"
