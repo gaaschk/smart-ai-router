@@ -50,7 +50,25 @@ def test_ceiling_waits_for_minimum_outcomes():
 def test_all_over_the_ceiling_still_routes():
     bad = (10, 20)
     d = _pick(rejects={"cheap": bad, "mid": bad, "pricey": bad})
-    assert not d.qualified and d.model in {"cheap", "mid", "pricey"}
+    # Every model clears the capability bar, so the fallback is about rejects
+    # and price, not margin: the cheapest of equally-rejected models.
+    assert not d.qualified and d.model == "cheap"
+    assert d.shortfalls() == {}
+    assert "()" not in d.explain()
+    assert "rejected too often" in d.explain()
+
+
+def test_all_over_the_ceiling_prefers_the_least_rejected():
+    d = _pick(rejects={"cheap": (15, 20), "mid": (10, 20), "pricey": (10, 20)})
+    assert not d.qualified and d.model == "mid"
+
+
+def test_nothing_clears_the_bar_still_ranks_by_margin_over_rejects():
+    # Both under the bar: the closest miss wins even with the worse record.
+    close = _m("close", 3, 3.0, 0.66)
+    far = _m("far", 1, 0.5, 0.40)
+    d = _pick([close, far], rejects={"close": (10, 20), "far": (0, 20)})
+    assert d.model == "close" and not d.qualified
 
 
 def test_ceiling_off_when_reject_routing_disabled(monkeypatch):

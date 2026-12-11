@@ -236,3 +236,16 @@ def test_failover_off_an_explored_pick_is_not_explored(client, monkeypatch):
         "SELECT routed_model, explored FROM usage_log ORDER BY rowid DESC LIMIT 1"
     ).fetchone()
     assert (row["routed_model"], row["explored"]) == (GOOD, 0)
+
+
+def test_reject_only_fallback_sends_no_caveat(client, monkeypatch):
+    # GOOD clears the capability bar; only its reject record keeps it out.
+    monkeypatch.setattr(
+        client.store, "reject_counts", lambda *a, **kw: {GOOD: (10, 20)}
+    )
+    r = _post(client, [{"role": "user", "content": _Q}])
+    assert r.status_code == 200
+    assert r.headers["X-Routed-Model"] == GOOD
+    assert r.headers["X-Qualified"] != "false"
+    assert r.headers["X-Escalated"] != "true"
+    assert r.json()["choices"][0]["message"]["content"] == "answer."

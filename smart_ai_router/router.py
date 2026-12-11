@@ -316,6 +316,12 @@ class RouteDecision:
                 f"{binding} needed {self.requirements[binding]:.2f}, "
                 f"has {self.scores.get(binding, 0.0):.2f}"
             ) + self._agentic_clause()
+        if not self.shortfalls():
+            # Capable on paper; only the reject ceiling kept it out.
+            return (
+                "every qualified model is rejected too often; "
+                "least-rejected picked" + self._agentic_clause()
+            )
         gaps = ", ".join(
             f"{f} needed {req:.2f}, best available has {actual:.2f}"
             for f, (req, actual) in self.shortfalls().items()
@@ -752,9 +758,17 @@ def _select(
     else:
         # Nothing is genuinely qualified. Take the model that falls shortest on
         # the binding field — cost is only a tiebreak here, because at this point
-        # the question is capability, not price.
+        # the question is capability, not price. Margins above the bar all count
+        # as 0: when the reject ceiling emptied the pool, every capable model ties
+        # on capability and the least-rejected, then cheapest, one wins.
         eligible.sort(
-            key=lambda s: (-_margin(s, requirements), s.cost, _price(s), s.value)
+            key=lambda s: (
+                -min(_margin(s, requirements), 0.0),
+                _smoothed(s) if on_rejects else 0.0,
+                s.cost,
+                _price(s),
+                s.value,
+            )
         )
         pick, is_qualified, n_qualified = eligible[0], False, 0
 

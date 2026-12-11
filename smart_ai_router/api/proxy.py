@@ -1762,7 +1762,11 @@ async def chat_completions(request: Request):
     # could not even detect, and the case the fabricated-regulatory-answer came
     # from: the honest move is to say so up front, not to answer confidently.
     # An explored pick sits under the bar on purpose; that is not an escalation.
-    underqualified = not decision.qualified and not decision.explored
+    # Nor is a fallback whose only cause was the reject ceiling: the pick clears
+    # every capability bar, so there is no gap to warn about.
+    underqualified = (
+        not decision.qualified and not decision.explored and bool(decision.shortfalls())
+    )
 
     # Either condition earns the user a prepended caveat: one is about cost, the
     # other about how far to trust the answer.
@@ -2020,7 +2024,9 @@ async def chat_completions(request: Request):
         routed_model = nxt.model
         request.state.routed_model = routed_model
         request.state.usage_explored = False
-        request.state.usage_escalated = not nxt.qualified or (
+        request.state.usage_escalated = (
+            not nxt.qualified and bool(nxt.shortfalls())
+        ) or (
             not (is_orchestrator or pool_pin or explicit_request)
             and "claude" in routed_model.lower()
         )
