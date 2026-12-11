@@ -1707,6 +1707,7 @@ async def chat_completions(request: Request):
             outcome=outcome,
             actual_model=routed_model,
             actual_qualified=decision.qualified,
+            explored=decision.explored,
             keyword_model=comparison.model if comparison else None,
             keyword_qualified=comparison.qualified if comparison else None,
             comparison_ms=round((time.monotonic() - started) * 1000),
@@ -2122,6 +2123,7 @@ async def chat_completions(request: Request):
             return rec.id
 
         async def _agent_generator() -> AsyncIterator[bytes]:
+            failed = False
             yield b": smart-ai-router connected\n\n"
             if inject_note:
                 yield f"data: {json.dumps({'choices': [{'index': 0, 'delta': {'role': 'assistant', 'content': _ESCALATION_NOTE}, 'finish_reason': None}]})}\n\n".encode()
@@ -2136,8 +2138,12 @@ async def chat_completions(request: Request):
                 stream_model=_stream_model,
                 register_file=_register_file,
             ):
+                # The loop reports a provider failure as an error frame and ends
+                # normally; that turn was never answered, so it isn't observed.
+                failed = failed or chunk.startswith(b'data: {"error"')
                 yield chunk
-            _observe_answer()
+            if not failed:
+                _observe_answer()
 
         return StreamingResponse(
             _with_heartbeat(_agent_generator()),
@@ -2373,4 +2379,6 @@ async def chat_completions(request: Request):
                 _schedule_gbrain_save_back(
                     user, gbrain_source, prompt_text, msg.get("content") or ""
                 )
+        if not request.state.usage_explored:  # failed over off the explored pick
+            routing_headers.pop("X-Explore", None)
         return JSONResponse(content=data, headers=routing_headers)

@@ -195,3 +195,44 @@ def test_vendor_pin_never_explores(client, monkeypatch):
     assert "X-Explore" not in r.headers
     # Still ranked on rejects, just never explored.
     assert all("rejects" in kw and not kw.get("explore") for kw in client.calls)
+
+
+@pytest.mark.parametrize("fails, rows", [(True, 0), (False, 1)])
+def test_agent_turn_is_observed_only_when_answered(client, monkeypatch, fails, rows):
+    from smart_ai_router.agent_loop import _content_delta, _sse
+
+    async def fake_loop(**_):
+        if fails:
+            yield _sse({"error": {"message": "boom", "type": "upstream_error"}})
+        else:
+            yield _content_delta("done.")
+        yield b"data: [DONE]\n\n"
+
+    monkeypatch.setattr("smart_ai_router.api.proxy.run_agent_loop", fake_loop)
+    msgs = [{"role": "user", "content": _Q}]
+    for _ in range(2):  # an identical resend is a regenerate of an answered turn
+        r = client.post(
+            "/v1/chat/completions",
+            json={"model": "auto", "messages": msgs, "agent": True},
+            headers=_AUTH,
+        )
+        assert r.status_code == 200
+        r.read()
+    assert len(_outcomes(client.store)) == rows
+
+
+def test_failover_off_an_explored_pick_is_not_explored(client, monkeypatch):
+    monkeypatch.setenv("SMART_ROUTER_EXPLORE_PERCENT", "100")
+
+    async def fake_post(self, url, **kwargs):
+        status = 500 if "gpt-cheap" in kwargs["json"]["model"] else 200
+        return httpx.Response(status, json=_REPLY, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+    r = _post(client, [{"role": "user", "content": _Q}])
+    assert r.status_code == 200
+    assert "X-Explore" not in r.headers
+    row = client.store._conn.execute(
+        "SELECT routed_model, explored FROM usage_log ORDER BY rowid DESC LIMIT 1"
+    ).fetchone()
+    assert (row["routed_model"], row["explored"]) == (GOOD, 0)
