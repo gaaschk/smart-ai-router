@@ -96,3 +96,35 @@ def test_free_model_over_the_ceiling_is_excluded():
     free = _m("free", 0, 0.0, 0.80)
     d = _pick([*POOL, free], rejects={"free": (10, 20)})
     assert d.model == "cheap" and d.reject_excluded == 1
+
+
+def test_explored_explain_is_not_the_fallback_text():
+    text = _pick([*POOL, U], explore=True).explain()
+    assert "clears every bar" not in text
+    assert text.startswith(
+        "exploring an unproven cheaper model (within 0.05 of the bar)"
+    )
+
+
+def test_explore_respects_output_room_for_long_documents():
+    cramped = ModelSpec(
+        "cramped",
+        cost=1,
+        cost_input=0.5,
+        cost_output=0.5,
+        max_output=1000,
+        profile={"software_engineering": 0.65},
+    )
+    d = _pick([*POOL, cramped], explore=True, min_output=8000)
+    assert d.model == "cheap" and not d.explored
+    # Without the long-output need it is explorable.
+    assert _pick([*POOL, cramped], explore=True).model == "cramped"
+
+
+def test_smoothed_rate_breaks_a_tie_under_cost_quality_bias(monkeypatch):
+    monkeypatch.setenv("SMART_ROUTER_COST_QUALITY_BIAS", "50")
+    a = _m("a-model", 2, 1.0, 0.80)
+    b = _m("b-model", 2, 1.0, 0.80)
+    assert _pick([a, b]).model == "a-model"
+    d = _pick([a, b], rejects={"a-model": (2, 0), "b-model": (0, 10)})
+    assert d.model == "b-model"

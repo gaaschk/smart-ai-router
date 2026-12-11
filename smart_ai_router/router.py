@@ -283,6 +283,7 @@ class RouteDecision:
     # they have reject_min_outcomes turns in this bucket. Same reason as above.
     explored: bool = False
     # Picked as an unproven cheaper model near the bar, not as the normal pick.
+    explore_window: float = 0.0  # how far under the bar an explored pick may be
     max_reject_pct: int = 0
     pick_rejects: tuple[int, int] = (0, 0)  # (rejects, n) for the pick
 
@@ -296,6 +297,13 @@ class RouteDecision:
 
     def explain(self) -> str:
         """One line naming the binding constraint, for logs and the UI badge."""
+        if self.explored:
+            # Not a fallback: the normal pick cleared the bar, so the "no model
+            # clears every bar" wording would be false here.
+            return (
+                "exploring an unproven cheaper model "
+                f"(within {self.explore_window:.2f} of the bar)"
+            ) + self._agentic_clause()
         if self.qualified:
             if not self.requirements:
                 return "no capability constraints" + self._agentic_clause()
@@ -336,8 +344,6 @@ class RouteDecision:
                 f"; {self.reject_excluded} skipped as rejected too often "
                 f"(max {self.max_reject_pct}%)"
             )
-        if self.explored:
-            clauses += "; exploring an unproven cheaper model"
         rejects, n = self.pick_rejects
         if n:
             short = self.model.rsplit("/", 1)[-1]
@@ -656,6 +662,10 @@ def _select(
             + ". Run sync() to populate the matrix."
         )
 
+    def _roomy(spec: ModelSpec) -> bool:
+        # Unknown ceiling (0, every local model) counts as roomy; see below.
+        return spec.max_output <= 0 or spec.max_output >= min_output
+
     def _counts(spec: ModelSpec) -> tuple[int, int]:
         return counts.get(spec.value, (0, 0))
 
@@ -671,7 +681,11 @@ def _select(
         return n >= min_outcomes and r / n > max_reject_pct / 100
 
     def _decision(
-        spec: ModelSpec, qualified: bool, qualified_count: int, explored: bool = False
+        spec: ModelSpec,
+        qualified: bool,
+        qualified_count: int,
+        explored: bool = False,
+        explore_window: float = 0.0,
     ) -> RouteDecision:
         return RouteDecision(
             model=spec.value,
@@ -685,6 +699,7 @@ def _select(
             output_deprioritized=output_deprioritized,
             reject_excluded=reject_excluded,
             explored=explored,
+            explore_window=explore_window,
             max_reject_pct=max_reject_pct,
             pick_rejects=_counts(spec),
         )
@@ -709,9 +724,7 @@ def _select(
         # models on no evidence.
         roomy = qualified
         if min_output > 0:
-            spacious = [
-                s for s in qualified if s.max_output <= 0 or s.max_output >= min_output
-            ]
+            spacious = [s for s in qualified if _roomy(s)]
             if spacious:
                 output_deprioritized = len(qualified) - len(spacious)
                 roomy = spacious
@@ -749,18 +762,24 @@ def _select(
         # Give an unproven model just under the bar a turn, so a cheap model that
         # never clears a bar on paper can still earn a record. Strictly cheaper
         # than the normal pick, so exploring never costs more.
+        # When the normal pick has room for a whole document, so must the explored
+        # one — the same output-room preference the qualified pool got above.
         window = float(_settings.get("explore_margin"))
         ceiling = _price(pick)
+        need_room = min_output > 0 and _roomy(pick)
         unproven = [
             s
             for s in eligible
             if _margin(s, requirements) >= -window
             and _price(s) < ceiling
             and _counts(s)[1] < min_outcomes
+            and (not need_room or _roomy(s))
         ]
         if unproven:
             cheapest = min(unproven, key=lambda s: (_price(s), s.cost, s.value))
-            return _decision(cheapest, False, n_qualified, explored=True)
+            return _decision(
+                cheapest, False, n_qualified, explored=True, explore_window=window
+            )
     return _decision(pick, is_qualified, n_qualified)
 
 
