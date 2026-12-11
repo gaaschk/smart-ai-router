@@ -164,3 +164,15 @@ def test_by_classifier_is_scoped_to_the_calling_user(store, admin_client):
         "/api/usage?days=365000", headers=_auth(created["key"])
     ).json()
     assert {r["key"] for r in body["by_classifier"]} == {"llm", ""}
+
+
+def test_usage_payload_has_by_reject(monkeypatch):
+    monkeypatch.setenv("SMART_ROUTER_API_KEYS", _ADMIN)
+    s = SqliteStore(":memory:")
+    s.record_turn_outcome(
+        user="alice", model="m", bucket="b@x", stakes="", outcome="reject", source="t"
+    )
+    client = _client(CapabilityRouter(store=s))
+    body = client.get("/api/usage?days=365000", headers=_auth(_ADMIN)).json()
+    assert body["by_reject"][0]["model"] == "m"
+    assert body["by_reject"][0]["rejects"] == 1
