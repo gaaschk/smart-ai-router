@@ -6,7 +6,7 @@ import logging
 import sqlite3
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from smart_ai_router.models import (
     ApiKey,
@@ -19,6 +19,11 @@ from smart_ai_router.models import (
     UsageRecord,
 )
 from smart_ai_router.profiler import apply_ratings, baseline_profile
+from smart_ai_router.routing_performance import (
+    PerformanceSample,
+    PerformanceSummary,
+    summarize_performance,
+)
 from smart_ai_router.store.base import MatrixStore
 
 _logger = logging.getLogger(__name__)
@@ -61,10 +66,24 @@ _TPS_MIN_TOKENS = 32
 class SqliteStore(MatrixStore):
     def __init__(self, path: str | Path = "~/.smart_ai_router.db"):
         self._path = Path(path).expanduser()
+        self._performance_cache: tuple[float, dict[str, PerformanceSummary]] | None = (
+            None
+        )
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(str(self._path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._migrate()
+        with self._lock:
+            columns = {r[1] for r in self._conn.execute("PRAGMA table_info(usage_log)")}
+            if "provider_attempt_ms" not in columns:
+                self._conn.execute(
+                    "ALTER TABLE usage_log ADD COLUMN provider_attempt_ms INTEGER NOT NULL DEFAULT 0"
+                )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_usage_performance_ts ON usage_log(ts) "
+                "WHERE provider_attempt_ms > 0"
+            )
+            self._conn.commit()
 
     def _migrate(self) -> None:
         with self._lock:
@@ -839,8 +858,8 @@ class SqliteStore(MatrixStore):
                     prompt_tokens, completion_tokens, cost_usd, status,
                     tokens_estimated, profile_json, classifier, latency_ms,
                     tools_offered, tool_stalled, modality, requested_model, escalated,
-                    explored
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    explored, provider_attempt_ms
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     ts,
                     usage.kind or _PROXY_KIND,
@@ -865,6 +884,7 @@ class SqliteStore(MatrixStore):
                     usage.requested_model,
                     1 if usage.escalated else 0,
                     1 if usage.explored else 0,
+                    max(0, int(usage.provider_attempt_ms or 0)),
                 ),
             )
             self._conn.commit()
@@ -911,6 +931,44 @@ class SqliteStore(MatrixStore):
                 (bucket, since_ts or ""),
             ).fetchall()
         return {r["model"]: (int(r["rejects"] or 0), int(r["n"])) for r in rows}
+
+    def performance_summaries(self) -> dict[str, PerformanceSummary]:
+        with self._lock:
+            now = time.monotonic()
+            cached = self._performance_cache
+            if cached is not None and now - cached[0] < 30:
+                return cached[1]
+            utc = datetime.now(timezone.utc)
+            since = (utc - timedelta(days=7)).isoformat()
+            rows = self._conn.execute(
+                """SELECT ts, routed_model, provider_attempt_ms, completion_tokens, tokens_estimated
+                   FROM usage_log
+                   WHERE ts >= ? AND provider_attempt_ms > 0 AND status BETWEEN 200 AND 299
+                     AND kind='proxy' AND modality='text'
+                   ORDER BY ts DESC LIMIT 30000""",
+                (since,),
+            ).fetchall()
+
+            def observations():
+                for row in rows:
+                    try:
+                        timestamp = datetime.fromisoformat(row["ts"]).timestamp()
+                    except (ValueError, TypeError):
+                        continue
+                    latency = row["provider_attempt_ms"]
+                    tokens = row["completion_tokens"]
+                    tps = (
+                        tokens * 1000 / latency
+                        if tokens >= 32 and not row["tokens_estimated"]
+                        else None
+                    )
+                    yield PerformanceSample(
+                        row["routed_model"], timestamp, latency, tps
+                    )
+
+            stats = summarize_performance(observations(), now=utc.timestamp())
+            self._performance_cache = (now, stats)
+            return stats
 
     def _blend_throughput(self, usage: UsageRecord) -> None:
         """Fold this call's delivered tokens/sec into the model's running average.
@@ -1940,6 +1998,7 @@ class SqliteStore(MatrixStore):
             profile=cls._json_column(row, "profile_json"),
             classifier=(row["classifier"] or "") if "classifier" in row.keys() else "",
             latency_ms=int(cls._num_column(row, "latency_ms")),
+            provider_attempt_ms=int(cls._num_column(row, "provider_attempt_ms")),
             tools_offered=cls._bool_column(row, "tools_offered"),
             tool_stalled=cls._bool_column(row, "tool_stalled"),
             explored=cls._bool_column(row, "explored"),

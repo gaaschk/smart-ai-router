@@ -160,6 +160,16 @@ SPECS: tuple[SettingSpec, ...] = (
         "excluded from routing (case-insensitive). e.g. mxfp8",
     ),
     SettingSpec(
+        key="weighted_model_routing",
+        env="SMART_ROUTER_WEIGHTED_MODEL_ROUTING",
+        type="bool",
+        default=False,
+        label="Weighted model routing",
+        group="Routing",
+        help="Rank on price, competence and rolling provider performance. "
+        "Replaces the hard speed floor when enabled; keeps model and key restrictions.",
+    ),
+    SettingSpec(
         key="explicit_only_models",
         env="SMART_ROUTER_EXPLICIT_ONLY_MODELS",
         type="str",
