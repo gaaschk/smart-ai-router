@@ -45,6 +45,7 @@ from smart_ai_router.taxonomy import (
     DEPTH_KEYS,
     DEPTH_RANK,
     FIELD_KEYS,
+    FOLLOWUP_KEYS,
     STAKES_KEYS,
     PromptProfile,
     normalize_profile,
@@ -88,8 +89,9 @@ _RESPONSE_FORMAT = {
                     "items": {"type": "string", "enum": list(DEMAND_KEYS)},
                 },
                 "stakes": {"type": "string", "enum": list(STAKES_KEYS)},
+                "followup": {"type": "string", "enum": list(FOLLOWUP_KEYS)},
             },
-            "required": ["domains", "demands", "stakes"],
+            "required": ["domains", "demands", "stakes", "followup"],
             "additionalProperties": False,
         },
     },
@@ -117,7 +119,7 @@ _SYSTEM_PROMPT = (
     "Decide what answering it *correctly* would require, and reply with ONLY a "
     "compact JSON object.\n"
     '{"domains": [{"field": <field>, "depth": <depth>}, ...], '
-    '"demands": [<demand>, ...], "stakes": <stakes>}\n'
+    '"demands": [<demand>, ...], "stakes": <stakes>, "followup": <followup>}\n'
     "\n"
     "domains: 1-3 fields the answer genuinely requires expertise in, most "
     "important first. Name a field only if a weakness there would make the "
@@ -171,6 +173,10 @@ _SYSTEM_PROMPT = (
     "is professional work (medium), not a financial or medical decision. medium "
     "for professional work that will actually be used; low for casual or "
     "exploratory questions.\n"
+    "\n"
+    "followup: reask if the request repeats, rephrases or corrects the user's "
+    "previous request because the answer didn't serve them; continue if it only "
+    "acknowledges or says go on; otherwise new.\n"
     "\n"
     "Judge what a correct answer demands, not the prompt's topic or its length. "
     "One short sentence can require frontier depth; a long request to reformat "

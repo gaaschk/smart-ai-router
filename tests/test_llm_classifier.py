@@ -199,7 +199,7 @@ def test_requests_strict_profile_schema(monkeypatch):
     js = rf["json_schema"]
     assert js["strict"] is True
     schema = js["schema"]
-    assert schema["required"] == ["domains", "demands", "stakes"]
+    assert schema["required"] == ["domains", "demands", "stakes", "followup"]
     item_props = schema["properties"]["domains"]["items"]["properties"]
     assert tuple(item_props["field"]["enum"]) == FIELD_KEYS
     assert tuple(item_props["depth"]["enum"]) == DEPTH_KEYS

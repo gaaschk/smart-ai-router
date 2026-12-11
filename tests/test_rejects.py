@@ -1,0 +1,83 @@
+from smart_ai_router import rejects
+from smart_ai_router.llm_classifier import _RESPONSE_FORMAT
+from smart_ai_router.rejects import TurnTracker, bucket_of
+from smart_ai_router.taxonomy import DomainNeed, PromptProfile, normalize_profile
+
+U = "alice"
+
+
+def _u(text):
+    return {"role": "user", "content": text}
+
+
+A = {"role": "assistant", "content": "ok"}
+T = {"role": "tool", "content": "result"}
+
+
+def _obs(t, msgs, model="A"):
+    t.observe(U, msgs, model=model, bucket="b", stakes="low")
+
+
+def _res(t, msgs, followup="new", cached=False):
+    return t.resolve(U, msgs, followup=followup, cached=cached)
+
+
+def test_bucket_of():
+    p = PromptProfile(domains=(DomainNeed("software_engineering", "practitioner"),))
+    assert bucket_of(p) == "software_engineering@practitioner"
+    assert bucket_of(PromptProfile(domains=())) == "general_knowledge@surface"
+
+
+def test_tool_loop_keeps_last_model():
+    t = TurnTracker()
+    _obs(t, [_u("build X")], "A")
+    _obs(t, [_u("build X"), A, T], "B")
+    assert _res(t, [_u("build X"), A, T]) is None
+    pending, outcome, source = _res(t, [_u("build X"), A, _u("thanks, next do Y")])
+    assert (pending.model, outcome, source) == ("B", "moved_on", "llm")
+
+
+def test_regenerate():
+    t = TurnTracker()
+    _obs(t, [_u("q")])
+    pending, outcome, source = _res(t, [_u("q")])
+    assert (outcome, source) == ("reject", "regenerate")
+    assert _res(t, [_u("q")]) is None  # consumed
+
+
+def test_reask_and_keyword_and_moved_on():
+    prior = [_u("q"), A]
+    for text, kw, want in [
+        ("asking again", {"followup": "reask"}, ("reject", "llm")),
+        ("that's wrong, the date is off", {}, ("reject", "keyword")),
+        ("why didn't work-stealing scale?", {}, ("moved_on", "llm")),
+        ("next", {"cached": True}, ("moved_on", "cache")),
+    ]:
+        t = TurnTracker()
+        _obs(t, [_u("q")])
+        _, outcome, source = _res(t, prior + [_u(text)], **kw)
+        assert (outcome, source) == want, text
+
+
+def test_no_prior():
+    assert _res(TurnTracker(), [_u("q")]) is None
+
+
+def test_followup_field():
+    base = {"domains": [{"field": "software_engineering", "depth": "practitioner"}]}
+    assert normalize_profile(base).followup == "new"
+    assert normalize_profile({**base, "followup": "bogus"}).followup == "new"
+    assert normalize_profile({**base, "followup": "reask"}).followup == "reask"
+    a = PromptProfile(domains=(DomainNeed("general_knowledge", "surface"),))
+    b = PromptProfile(domains=a.domains, followup="reask")
+    assert a == b and hash(a) == hash(b)
+
+
+def test_schema_requires_followup():
+    schema = _RESPONSE_FORMAT["json_schema"]["schema"]
+    assert "followup" in schema["required"]
+    assert "followup" in schema["properties"]
+
+
+def test_module_tracker():
+    assert isinstance(rejects.tracker, TurnTracker)
