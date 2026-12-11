@@ -569,11 +569,16 @@ def classify_profile(prompt: str) -> PromptProfile:
     if len(prompt) >= _LEN_HARD:
         demands.add("long_synthesis")
 
+    # Stakes = a decision the user will act on. A cue field only says what the prompt
+    # mentions; when the legacy domain already found real work (coding/docs/reasoning),
+    # "write the service with GDPR compliance logging" is not that decision, so stakes
+    # stay low. Only a prompt with no such work ("general") is read as about the cue field.
     stakes = "low"
-    if any(f in _HIGH_STAKES_FIELDS for f in hit_fields):
-        stakes = "high"
-    elif any(f in _MEDIUM_STAKES_FIELDS for f in hit_fields):
-        stakes = "medium"
+    if domain == "general":
+        if any(f in _HIGH_STAKES_FIELDS for f in hit_fields):
+            stakes = "high"
+        elif any(f in _MEDIUM_STAKES_FIELDS for f in hit_fields):
+            stakes = "medium"
 
     return PromptProfile(
         domains=tuple(needs), demands=frozenset(demands), stakes=stakes

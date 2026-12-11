@@ -212,3 +212,23 @@ def test_keyword_fallback_never_profiles_past_practitioner():
     )
     assert "law_regulatory" in {d.field for d in profile.domains}
     assert profile.stakes == "high"
+
+
+def test_keyword_stakes_ignore_secondary_topic_fields():
+    from smart_ai_router.classifier import classify_profile
+
+    p = classify_profile(
+        "Write the Python function and class for our loan servicing system: amortization "
+        "schedules, escrow, and GDPR compliance logging for borrower records."
+    )
+    assert p.primary_field() == "software_engineering"
+    assert p.stakes != "high"
+
+
+def test_keyword_stakes_high_when_the_prompt_is_mainly_legal():
+    from smart_ai_router.classifier import classify_profile
+
+    p = classify_profile(
+        "Is my landlord liable under state statute for keeping my deposit?"
+    )
+    assert p.stakes == "high"
