@@ -1267,8 +1267,9 @@ class SqliteStore(MatrixStore):
                 f"(user || ' · ' || key_prefix) AS key, {_sums}",
                 "GROUP BY user, key_prefix ORDER BY cost_usd DESC, requests DESC",
             )
+            # `where` is fixed SQL ("WHERE ts >= ?" [+ " AND user = ?"]); values bind.
             by_reject_rows = self._conn.execute(
-                "SELECT model, bucket, COUNT(*) AS n, "
+                "SELECT model, bucket, COUNT(*) AS n, "  # nosec B608
                 "SUM(outcome='reject') AS rejects, "
                 "SUM(explored) AS explored_n, "
                 "SUM(explored AND outcome='reject') AS explored_rejects "
