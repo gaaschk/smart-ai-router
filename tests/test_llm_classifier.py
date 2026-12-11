@@ -732,3 +732,31 @@ def test_rubric_says_stakes_is_about_the_decision_not_the_topic():
     text = _system_prompt()
     assert "loan-servicing" in text
     assert "not the topic" in text
+
+
+def test_classifier_attempt_logs_timing_without_inputs(monkeypatch, caplog):
+    import logging
+
+    _mock_reply(monkeypatch, "secret-response-body", {})
+    with caplog.at_level(logging.INFO, logger="uvicorn.error"):
+        result = asyncio.run(
+            classify_profile_llm(
+                "secret-prompt",
+                base_url="http://localhost:11434/v1",
+                model="test-model",
+                api_key="secret-api-key",
+            )
+        )
+    assert result is None
+    line = next(
+        r.message
+        for r in caplog.records
+        if r.message.startswith("[classifier_attempt] ")
+    )
+    event = json.loads(line.split(" ", 1)[1])
+    assert event["model"] == "test-model"
+    assert event["outcome"] == "invalid_profile"
+    assert event["status"] == 200
+    assert event["http_ms"] >= 0
+    assert event["processing_ms"] >= 0
+    assert "secret-" not in line

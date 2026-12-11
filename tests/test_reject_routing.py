@@ -159,3 +159,14 @@ def test_no_explore_beside_a_free_pick():
     free = _m("free", 0, 0.0, 0.80)
     d = _pick([free, U], explore=True)
     assert d.model == "free" and not d.explored
+
+
+def test_github_reject_policy_precedes_local_weighted_ranking(monkeypatch):
+    monkeypatch.setenv("SMART_ROUTER_WEIGHTED_MODEL_ROUTING", "true")
+    monkeypatch.setenv("SMART_ROUTER_REJECT_ROUTING", "true")
+    roomy = _m("a-roomy", 2, 1.0, 0.90)
+    tight = _m("b-tight", 2, 1.0, 0.70)
+    stats = {"a-roomy": (3, 10), "b-tight": (0, 10)}
+    assert _pick([roomy, tight], rejects=stats).model == "b-tight"
+    monkeypatch.setenv("SMART_ROUTER_REJECT_ROUTING", "false")
+    assert _pick([roomy, tight], rejects=stats).model == "a-roomy"

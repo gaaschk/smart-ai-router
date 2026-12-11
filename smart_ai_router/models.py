@@ -336,6 +336,7 @@ class UsageRecord:
     # and a model that is simply slow look identical once collapsed into one
     # number, and only one of them is worth routing around.
     latency_ms: int = 0
+    provider_attempt_ms: int = 0  # only complete, successful provider attempts
     # Whether this call offered the model tools, and whether it stalled on them —
     # returned neither a tool call nor a substantive reply. Together they are the
     # sample that feeds ModelSpec.observed_tool_health; a call with no tools tells

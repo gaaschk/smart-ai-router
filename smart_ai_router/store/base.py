@@ -166,6 +166,10 @@ class MatrixStore(ABC):
         ("" = unbounded) bounds the window.
         """
 
+    def performance_summaries(self):
+        """Recent completed provider performance, if this store measures it."""
+        return {}
+
     @abstractmethod
     def usage_profiles(self, *, since_ts: str = "", limit: int = 200) -> list[dict]:
         """Distinct prompt profiles actually routed, most frequent first.

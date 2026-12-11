@@ -27,6 +27,7 @@ from datetime import datetime, timezone
 from smart_ai_router import settings as _settings
 from smart_ai_router.models import ModelSpec
 from smart_ai_router.pricing import blended_rate
+from smart_ai_router.routing_performance import PerformanceSummary
 from smart_ai_router.scope import ModelScope
 from smart_ai_router.store.base import MatrixStore
 from smart_ai_router.taxonomy import (
@@ -234,6 +235,29 @@ def _rank_by_bias(
     return sorted(pool, key=score)
 
 
+def _weighted_score(
+    spec: ModelSpec,
+    requirements: dict[str, float],
+    performance: dict[str, PerformanceSummary],
+) -> tuple[float, str]:
+    # Fixed scales make comparisons stable when an unrelated model enters the
+    # pool. No maximum price; the higher-cost candidate has to earn its place.
+    cost = math.log1p(_price(spec)) / math.log(11.0)
+    quality = _margin(spec, requirements) / 0.20
+    stats = performance.get(spec.value)
+    # Center unknowns at the reference, not at fast or slow. Bound the effect
+    # of speed on the score, including for an unusually slow tail.
+    penalty = 0.0
+    if stats:
+        if stats.median_tps:
+            penalty += 0.5 * max(-1.0, min(1.0, math.log2(30 / stats.median_tps)))
+        if stats.p95_latency_ms:
+            penalty += 0.5 * max(
+                -1.0, min(1.0, math.log2(stats.p95_latency_ms / 30000))
+            )
+    return (0.60 * cost - 0.30 * quality + 0.10 * penalty, spec.value)
+
+
 def _margin(spec: ModelSpec, requirements: dict[str, float]) -> float:
     """How much room this model has on its *weakest* required field.
 
@@ -397,6 +421,10 @@ def select(
     """
     return _select(
         store.all_models(),
+        performance=store.performance_summaries()
+        if _settings.get_bool("weighted_model_routing")
+        and hasattr(store, "performance_summaries")
+        else None,
         requirements=profile.requirements(),
         described_as=profile.describe(),
         needs_tools=needs_tools,
@@ -429,6 +457,7 @@ def select_from(
     allow_explicit_only: bool = False,
     rejects: dict[str, tuple[int, int]] | None = None,
     explore: bool = False,
+    performance: dict[str, PerformanceSummary] | None = None,
 ) -> RouteDecision:
     """select() against an explicit candidate list instead of a store.
 
@@ -454,6 +483,7 @@ def select_from(
         allow_explicit_only=allow_explicit_only,
         rejects=rejects,
         explore=explore,
+        performance=performance,
     )
 
 
@@ -475,6 +505,7 @@ def _select(
     allow_explicit_only: bool = False,
     rejects: dict[str, tuple[int, int]] | None = None,
     explore: bool = False,
+    performance: dict[str, PerformanceSummary] | None = None,
 ) -> RouteDecision:
     """The matcher, against an explicit {field: minimum score} map.
 
@@ -493,7 +524,6 @@ def _select(
     _deny = _denylisted()
     _explicit = () if allow_explicit_only else explicit_only_patterns()
     _agent_deny = _agent_denylisted() if agent_mode else ()
-    min_tps: float = max(0.0, float(_settings.get_int("min_tokens_per_second")))
     assumed_local_tps: float = max(0.0, float(_settings.get_int("assumed_local_tps")))
     stale_days: int = max(0, _settings.get_int("tps_staleness_days"))
     # Stored as a percentage in settings (a floor of "70" reads better than "0.7"
@@ -504,6 +534,14 @@ def _select(
     # The switch gates the ceiling and the tiebreak only — exploration is the
     # caller's call (it already gated `explore` on stakes, user and coin flip).
     on_rejects = rejects is not None and _settings.get_bool("reject_routing")
+    # GitHub's reject policy takes precedence on requests using outcome data
+    # or exploration. Weighted routing remains available on the other path.
+    weighted = (
+        _settings.get_bool("weighted_model_routing") and not on_rejects and not explore
+    )
+    min_tps = (
+        0.0 if weighted else max(0.0, float(_settings.get_int("min_tokens_per_second")))
+    )
     max_reject_pct = max(0, _settings.get_int("max_reject_rate"))
     min_outcomes = max(1, _settings.get_int("reject_min_outcomes"))
     counts = rejects or {}
@@ -738,9 +776,12 @@ def _select(
         # touches the setting sees no change: the blend below ranks on real price
         # and would reorder within a tier even at bias 0.
         bias = _cost_quality_bias()
-        if bias <= 0:
-            # The smoothed reject rate sits between price and margin; a constant
-            # when not routing on rejects, so the old order is untouched.
+        if weighted:
+            roomy.sort(
+                key=lambda s: _weighted_score(s, requirements, performance or {})
+            )
+        elif bias <= 0:
+            # Preserve upstream reject-aware ordering when active.
             roomy.sort(
                 key=lambda s: (
                     s.cost,
@@ -761,6 +802,19 @@ def _select(
         # the question is capability, not price. Margins above the bar all count
         # as 0: when the reject ceiling emptied the pool, every capable model ties
         # on capability and the least-rejected, then cheapest, one wins.
+        if weighted:
+            best_margin = max(_margin(s, requirements) for s in eligible)
+            nearby = [
+                s for s in eligible if _margin(s, requirements) >= best_margin - 0.03
+            ]
+            return _decision(
+                min(
+                    nearby,
+                    key=lambda s: _weighted_score(s, requirements, performance or {}),
+                ),
+                False,
+                0,
+            )
         eligible.sort(
             key=lambda s: (
                 -min(_margin(s, requirements), 0.0),
