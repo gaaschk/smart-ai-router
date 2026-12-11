@@ -84,6 +84,8 @@ class CapabilityRouter:
         exclude: set[str] | None = None,
         scope: ModelScope | None = None,
         agent_mode: bool = False,
+        rejects: dict[str, tuple[int, int]] | None = None,
+        explore: bool = False,
     ) -> RouteDecision:
         """Route on a full prompt profile, returning the decision *and why*.
 
@@ -102,6 +104,8 @@ class CapabilityRouter:
             scope=scope,
             thresholds=self._thresholds,
             agent_mode=agent_mode,
+            rejects=rejects,
+            explore=explore,
         )
 
     def select_from(
@@ -117,6 +121,8 @@ class CapabilityRouter:
         scope: ModelScope | None = None,
         agent_mode: bool = False,
         allow_explicit_only: bool = False,
+        rejects: dict[str, tuple[int, int]] | None = None,
+        explore: bool = False,
     ) -> RouteDecision:
         """select() over an explicit candidate pool instead of the whole store.
 
@@ -138,6 +144,8 @@ class CapabilityRouter:
             thresholds=self._thresholds,
             agent_mode=agent_mode,
             allow_explicit_only=allow_explicit_only,
+            rejects=rejects,
+            explore=explore,
         )
 
     # ── Capabilities ───────────────────────────────────────────────────────────
