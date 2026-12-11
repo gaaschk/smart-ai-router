@@ -190,3 +190,25 @@ def test_profile_depth_is_never_below_practitioner_for_professional_fields():
     profile = classify_profile("patient dosage?")
     med = next(n for n in profile.domains if n.field == "medicine_health")
     assert med.depth in {"practitioner", "specialist", "frontier"}
+
+
+def test_keyword_fallback_never_profiles_past_practitioner():
+    """The keyword classifier can't judge depth: any prompt over 800 chars read
+    as "hard" → specialist on every cue field, which with the stacked bumps left
+    only frontier models qualified. On the mini (Dec 2026) keyword-classified
+    turns cost $151.90 in 14 days vs $6.85 for a similar number of LLM ones.
+    It still names the fields and stakes, so a regulatory prompt keeps a law bar.
+    """
+    from smart_ai_router.classifier import classify_profile
+    from smart_ai_router.taxonomy import DEPTH_RANK
+
+    prompt = (
+        "Refactor this service and cite the relevant GDPR regulation sections "
+        "for compliance; prove the migration is correct. " + "def f(): pass\n" * 200
+    )
+    profile = classify_profile(prompt)
+    assert all(
+        DEPTH_RANK[d.depth] <= DEPTH_RANK["practitioner"] for d in profile.domains
+    )
+    assert "law_regulatory" in {d.field for d in profile.domains}
+    assert profile.stakes == "high"

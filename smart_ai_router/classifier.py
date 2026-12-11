@@ -14,8 +14,8 @@ cannot judge how *deep* into a field an answer must go — that is exactly what 
 gets wrong. What it can do reliably is recognize which professional field a
 prompt is in, and whether the answer will have to name real statutes, standards,
 or dosages. classify_profile() therefore takes its depth from the legacy
-complexity heuristic and spends its effort on naming the right fields, which is
-where a mis-route is most expensive.
+complexity heuristic capped at practitioner, and spends its effort on naming the
+right fields, which is where a mis-route is most expensive.
 
 Domain:     "coding" | "docs" | "reasoning" | "general"
 Complexity: "trivial" | "moderate" | "hard"
@@ -528,8 +528,8 @@ def classify_profile(prompt: str) -> PromptProfile:
     """Build a PromptProfile from prompt text alone — the no-LLM fallback.
 
     The legacy (domain, complexity) heuristic supplies the primary field and the
-    depth. On top of that, professional-field cues can add up to two more fields
-    at the same depth, and set stakes/demands. That combination is what stops a
+    depth, capped at practitioner. On top of that, professional-field cues can
+    add up to two more fields at practitioner, and set stakes/demands. That combination is what stops a
     cheap coding-specialist from winning a regulatory prompt: even though the
     depth estimate is crude, naming `law_regulatory` at all means the model has
     to clear a bar there too.
@@ -537,13 +537,16 @@ def classify_profile(prompt: str) -> PromptProfile:
     domain, complexity = classify(prompt)
     base = profile_from_labels(domain, complexity)
     primary = base.domains[0]
+    # Never past practitioner: keyword depth is mostly prompt length (800+ chars
+    # reads "hard" → specialist), and specialist on every cue field plus bumps
+    # left only frontier models qualified — $151.90 vs $6.85 for LLM-profiled
+    # turns over 14 days on the mini (Dec 2026). Fields and stakes still apply.
+    if DEPTH_RANK.get(primary.depth, 0) > DEPTH_RANK["practitioner"]:
+        primary = DomainNeed(field=primary.field, depth="practitioner")
 
-    # Depth for cue-detected fields: reuse the primary's depth, but never below
-    # practitioner. A prompt that reaches into medicine or law at all is past the
-    # point where "any well-informed generalist" is the right answer.
-    depth = primary.depth
-    if DEPTH_RANK.get(depth, 0) < DEPTH_RANK["practitioner"]:
-        depth = "practitioner"
+    # Cue-detected fields sit at practitioner: a prompt that reaches into
+    # medicine or law at all is past "any well-informed generalist".
+    depth = "practitioner"
 
     lower = prompt.lower()
     needs = [primary]
