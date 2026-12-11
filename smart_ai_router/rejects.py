@@ -19,8 +19,8 @@ _MAX_ENTRIES = 2048
 # Anchored: the phrase must start the turn, so "why didn't work-stealing scale"
 # is not a correction.
 _CORRECTION_RE = re.compile(
-    r"^\s*(?:that'?s wrong|that is wrong|didn'?t work|doesn'?t work|still broken|"
-    r"still not working|try again|not what i asked|that'?s not right)\b",
+    r"^\s*(?:that['’]?s wrong|that is wrong|didn['’]?t work|doesn['’]?t work|still broken|"
+    r"still not working|try again|not what i asked|that['’]?s not right)(?![-\w])",
     re.IGNORECASE,
 )
 

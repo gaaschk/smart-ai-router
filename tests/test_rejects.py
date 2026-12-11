@@ -81,3 +81,17 @@ def test_schema_requires_followup():
 
 def test_module_tracker():
     assert isinstance(rejects.tracker, TurnTracker)
+
+
+def test_correction_curly_and_hyphen():
+    assert rejects.is_correction("That’s wrong")
+    assert rejects.is_correction("didn’t work again")
+    assert not rejects.is_correction("Didn't work-stealing help?")
+
+
+def test_cap_evicts_oldest():
+    t = TurnTracker(cap=2)
+    for q in ("q1", "q2", "q3"):
+        _obs(t, [_u(q)])
+    assert _res(t, [_u("q1")]) is None
+    assert _res(t, [_u("q3")]) is not None
