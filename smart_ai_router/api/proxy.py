@@ -1468,6 +1468,7 @@ async def chat_completions(request: Request):
                     stakes=prev.stakes,
                     outcome=outcome,
                     source=source,
+                    explored=prev.explored,
                 )
         except Exception as exc:  # noqa: BLE001 - best-effort
             print(f"[proxy] turn outcome not recorded: {exc}", file=sys.stderr)
@@ -1975,7 +1976,12 @@ async def chat_completions(request: Request):
             return
         try:
             _rejects.tracker.observe(
-                user, messages, model=routed_model, bucket=bucket, stakes=profile.stakes
+                user,
+                messages,
+                model=routed_model,
+                bucket=bucket,
+                stakes=profile.stakes,
+                explored=bool(getattr(request.state, "usage_explored", False)),
             )
         except Exception as exc:  # noqa: BLE001 - best-effort
             print(f"[proxy] turn not observed: {exc}", file=sys.stderr)

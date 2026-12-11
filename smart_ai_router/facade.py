@@ -371,6 +371,7 @@ class CapabilityRouter:
         stakes: str,
         outcome: str,
         source: str,
+        explored: bool = False,
     ) -> None:
         self._store.record_turn_outcome(
             user=user,
@@ -379,6 +380,7 @@ class CapabilityRouter:
             stakes=stakes,
             outcome=outcome,
             source=source,
+            explored=explored,
         )
 
     def reject_counts(self, bucket: str, since_ts: str) -> dict[str, tuple[int, int]]:

@@ -103,6 +103,7 @@ class MatrixStore(ABC):
         stakes: str,
         outcome: str,
         source: str,
+        explored: bool = False,
     ) -> None:
         """Record whether the user re-asked ("reject") or continued ("moved_on")
         after a model's answer. Optional, like failures."""

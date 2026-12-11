@@ -46,6 +46,7 @@ class PendingTurn:
     bucket: str
     stakes: str
     at: float  # tracker clock (monotonic) when the answer was observed
+    explored: bool = False  # the answer came from an explored pick
 
 
 class TurnTracker:
@@ -83,14 +84,23 @@ class TurnTracker:
         return prev, "moved_on", "cache" if cached else "llm"
 
     def observe(
-        self, user: str, messages: list[dict], *, model: str, bucket: str, stakes: str
+        self,
+        user: str,
+        messages: list[dict],
+        *,
+        model: str,
+        bucket: str,
+        stakes: str,
+        explored: bool = False,
     ) -> None:
         turns = _user_turns(messages)
         if not turns:
             return
         key = _key(user, turns)
         with self._lock:
-            self._data[key] = PendingTurn(model, bucket, stakes, self._clock())
+            self._data[key] = PendingTurn(
+                model, bucket, stakes, self._clock(), explored
+            )
             self._data.move_to_end(key)
             while len(self._data) > self._cap:
                 self._data.popitem(last=False)

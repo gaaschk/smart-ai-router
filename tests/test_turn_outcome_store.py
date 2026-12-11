@@ -48,3 +48,42 @@ def test_explored_roundtrip(tmp_path):
     s.record_usage(UsageRecord(user="u", routed_model="A"))
     got = s.recent_usage("u", "")
     assert [r.explored for r in got] == [True, False]
+
+
+def test_explored_outcomes_are_counted_separately(tmp_path):
+    s = _store(tmp_path)
+    kw = dict(user="u", model="A", bucket="b", stakes="low", source="t")
+    s.record_turn_outcome(outcome="reject", explored=True, **kw)
+    s.record_turn_outcome(outcome="moved_on", explored=True, **kw)
+    rows = {r["model"]: r for r in s.usage_summary()["by_reject"]}
+    assert (rows["A"]["n"], rows["A"]["explored_n"]) == (12, 2)
+    assert rows["A"]["explored_rejects"] == 1
+    assert (rows["B"]["explored_n"], rows["B"]["explored_rejects"]) == (0, 0)
+
+
+def test_turn_outcome_gains_explored_column(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "old.db"
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "CREATE TABLE turn_outcome (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "ts TEXT DEFAULT '', user TEXT DEFAULT '', model TEXT DEFAULT '', "
+        "bucket TEXT DEFAULT '', stakes TEXT DEFAULT '', outcome TEXT DEFAULT '', "
+        "source TEXT DEFAULT '')"
+    )
+    conn.execute("INSERT INTO turn_outcome (model, outcome) VALUES ('A', 'reject')")
+    conn.commit()
+    conn.close()
+    s = SqliteStore(path)
+    s.record_turn_outcome(
+        user="u",
+        model="A",
+        bucket="",
+        stakes="",
+        outcome="reject",
+        source="t",
+        explored=True,
+    )
+    row = s.usage_summary()["by_reject"][0]
+    assert (row["n"], row["explored_n"], row["explored_rejects"]) == (2, 1, 1)

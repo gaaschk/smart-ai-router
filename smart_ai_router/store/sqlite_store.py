@@ -139,7 +139,8 @@ class SqliteStore(MatrixStore):
                     bucket  TEXT DEFAULT '',
                     stakes  TEXT DEFAULT '',
                     outcome TEXT DEFAULT '',
-                    source  TEXT DEFAULT ''
+                    source  TEXT DEFAULT '',
+                    explored INTEGER DEFAULT 0
                 )
             """)
             self._conn.execute(
@@ -416,6 +417,14 @@ class SqliteStore(MatrixStore):
                     )
                 except sqlite3.OperationalError:
                     pass  # already exists
+            # Additive migration: was the answered turn an explored pick. 0 for
+            # older rows, which predate exploration being recorded.
+            try:
+                self._conn.execute(
+                    "ALTER TABLE turn_outcome ADD COLUMN explored INTEGER DEFAULT 0"
+                )
+            except sqlite3.OperationalError:
+                pass  # already exists
             # Additive migration: whether the admin identity may see this thread.
             # DEFAULT 1 backfills every existing chat as shared, which is both the
             # product default and the only honest read of history written before the
@@ -871,14 +880,25 @@ class SqliteStore(MatrixStore):
         stakes: str,
         outcome: str,
         source: str,
+        explored: bool = False,
     ) -> None:
         if outcome not in ("reject", "moved_on"):
             raise ValueError(f"outcome must be 'reject' or 'moved_on', got {outcome!r}")
         with self._lock:
             self._conn.execute(
-                "INSERT INTO turn_outcome (ts, user, model, bucket, stakes, outcome, source) "
-                "VALUES (?,?,?,?,?,?,?)",
-                (_utcnow_iso(), user, model, bucket, stakes, outcome, source),
+                "INSERT INTO turn_outcome "
+                "(ts, user, model, bucket, stakes, outcome, source, explored) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (
+                    _utcnow_iso(),
+                    user,
+                    model,
+                    bucket,
+                    stakes,
+                    outcome,
+                    source,
+                    1 if explored else 0,
+                ),
             )
             self._conn.commit()
 
@@ -1249,7 +1269,10 @@ class SqliteStore(MatrixStore):
             )
             by_reject_rows = self._conn.execute(
                 "SELECT model, bucket, COUNT(*) AS n, "
-                "SUM(outcome='reject') AS rejects FROM turn_outcome "
+                "SUM(outcome='reject') AS rejects, "
+                "SUM(explored) AS explored_n, "
+                "SUM(explored AND outcome='reject') AS explored_rejects "
+                "FROM turn_outcome "
                 f"{where} GROUP BY model, bucket ORDER BY n DESC, model, bucket",
                 params,
             ).fetchall()
@@ -1298,6 +1321,10 @@ class SqliteStore(MatrixStore):
                     "reject_rate": (r["rejects"] or 0) / r["n"],
                     # Same prior as the router's tiebreak: (rejects+1)/(n+10).
                     "smoothed_rate": ((r["rejects"] or 0) + 1) / (r["n"] + 10),
+                    # Turns answered by an explored pick, so exploration's own
+                    # reject rate can be read apart from the normal picks'.
+                    "explored_n": r["explored_n"] or 0,
+                    "explored_rejects": r["explored_rejects"] or 0,
                 }
                 for r in by_reject_rows
             ],

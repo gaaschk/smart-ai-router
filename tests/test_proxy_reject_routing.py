@@ -249,3 +249,11 @@ def test_reject_only_fallback_sends_no_caveat(client, monkeypatch):
     assert r.headers["X-Qualified"] != "false"
     assert r.headers["X-Escalated"] != "true"
     assert r.json()["choices"][0]["message"]["content"] == "answer."
+
+
+def test_outcome_of_an_explored_turn_is_marked_explored(client, monkeypatch):
+    monkeypatch.setenv("SMART_ROUTER_EXPLORE_PERCENT", "100")
+    first = _two_turns(client)
+    assert first.headers["X-Explore"] == "true"
+    row = client.store._conn.execute("SELECT explored FROM turn_outcome").fetchone()
+    assert row["explored"] == 1

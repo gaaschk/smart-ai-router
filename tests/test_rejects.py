@@ -98,6 +98,15 @@ def test_user_turn_right_after_a_tool_result_is_not_a_new_turn():
     assert _res(t, [_u("q"), A, T, _u("that's wrong")]) is None
 
 
+def test_explored_is_carried_to_the_outcome():
+    t = TurnTracker()
+    t.observe(U, [_u("q")], model="A", bucket="b", stakes="low", explored=True)
+    pending, _, _ = _res(t, [_u("q"), A, _u("next")])
+    assert pending.explored
+    _obs(t, [_u("r")])
+    assert not _res(t, [_u("r"), A, _u("next")])[0].explored
+
+
 def test_no_prior():
     assert _res(TurnTracker(), [_u("q")]) is None
 

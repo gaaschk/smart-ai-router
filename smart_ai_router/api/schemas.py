@@ -226,6 +226,8 @@ class RejectRow(BaseModel):
     moved_on: int
     reject_rate: float
     smoothed_rate: float
+    explored_n: int = 0
+    explored_rejects: int = 0
 
 
 class UsageOverhead(BaseModel):
