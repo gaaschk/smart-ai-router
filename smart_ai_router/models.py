@@ -347,5 +347,8 @@ class UsageRecord:
     # previously discarded whenever capture sampling didn't fire.
     tools_offered: bool = False
     tool_stalled: bool = False
+    # True when this call was an exploration pick (reject-rate routing sampling a
+    # model it has little data on) rather than the normal choice.
+    explored: bool = False
     id: int = 0
     ts: str = ""

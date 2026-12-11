@@ -94,6 +94,23 @@ class MatrixStore(ABC):
     @abstractmethod
     def record_usage(self, usage: UsageRecord) -> None: ...
 
+    def record_turn_outcome(
+        self,
+        *,
+        user: str,
+        model: str,
+        bucket: str,
+        stakes: str,
+        outcome: str,
+        source: str,
+    ) -> None:
+        """Record whether the user re-asked ("reject") or continued ("moved_on")
+        after a model's answer. Optional, like failures."""
+
+    def reject_counts(self, bucket: str, since_ts: str) -> dict[str, tuple[int, int]]:
+        """model -> (rejects, n) for one bucket since since_ts."""
+        return {}
+
     def set_tool_probe(self, model: str, verdict: str, note: str = "") -> None:
         """Store the verdict of a tool-call probe. Optional, like failures."""
 

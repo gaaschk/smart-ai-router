@@ -354,6 +354,28 @@ class CapabilityRouter:
     def record_usage(self, usage: UsageRecord) -> None:
         self._store.record_usage(usage)
 
+    def record_turn_outcome(
+        self,
+        *,
+        user: str,
+        model: str,
+        bucket: str,
+        stakes: str,
+        outcome: str,
+        source: str,
+    ) -> None:
+        self._store.record_turn_outcome(
+            user=user,
+            model=model,
+            bucket=bucket,
+            stakes=stakes,
+            outcome=outcome,
+            source=source,
+        )
+
+    def reject_counts(self, bucket: str, since_ts: str) -> dict[str, tuple[int, int]]:
+        return self._store.reject_counts(bucket, since_ts)
+
     def recent_usage(self, user: str, since_ts: str) -> list[UsageRecord]:
         return self._store.recent_usage(user, since_ts)
 
