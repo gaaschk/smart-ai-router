@@ -176,3 +176,15 @@ def test_usage_payload_has_by_reject(monkeypatch):
     body = client.get("/api/usage?days=365000", headers=_auth(_ADMIN)).json()
     assert body["by_reject"][0]["model"] == "m"
     assert body["by_reject"][0]["rejects"] == 1
+    assert body["by_reject"][0]["explored_n"] == 0
+
+
+def test_reject_table_note_says_who_is_recorded():
+    from pathlib import Path
+
+    ui = Path(__file__).resolve().parents[1] / "smart_ai_router/api/ui/index.html"
+    page = ui.read_text()
+    section = page[page.index('id="usage-reject-section"') :]
+    section = section[: section.index("</table>")]
+    assert "A reject is a re-ask. Turns with no follow-up aren't counted." in section
+    assert "Recorded for signed-in API keys only." in section
