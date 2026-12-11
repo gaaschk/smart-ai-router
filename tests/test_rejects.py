@@ -59,6 +59,45 @@ def test_reask_and_keyword_and_moved_on():
         assert (outcome, source) == want, text
 
 
+class _Clock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+
+def test_regenerate_after_ten_minutes_is_unknown():
+    clock = _Clock()
+    t = TurnTracker(clock=clock)
+    _obs(t, [_u("q")])
+    clock.now += 11 * 60
+    assert _res(t, [_u("q")]) is None
+    assert _res(t, [_u("q")]) is None  # dropped, not kept for later
+
+
+def test_regenerate_within_ten_minutes_counts():
+    clock = _Clock()
+    t = TurnTracker(clock=clock)
+    _obs(t, [_u("q")])
+    clock.now += 9 * 60
+    assert _res(t, [_u("q")])[1:] == ("reject", "regenerate")
+
+
+def test_next_turn_after_a_day_is_unknown():
+    clock = _Clock()
+    t = TurnTracker(clock=clock)
+    _obs(t, [_u("q")])
+    clock.now += 25 * 3600
+    assert _res(t, [_u("q"), A, _u("that's wrong")]) is None
+
+
+def test_user_turn_right_after_a_tool_result_is_not_a_new_turn():
+    t = TurnTracker()
+    _obs(t, [_u("q")])
+    assert _res(t, [_u("q"), A, T, _u("that's wrong")]) is None
+
+
 def test_no_prior():
     assert _res(TurnTracker(), [_u("q")]) is None
 

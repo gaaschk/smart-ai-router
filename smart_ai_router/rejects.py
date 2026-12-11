@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 import threading
+import time
 from collections import OrderedDict
 from dataclasses import dataclass
 
@@ -15,6 +16,10 @@ from smart_ai_router.profile_cache import _key, _user_turns
 from smart_ai_router.taxonomy import PromptProfile
 
 _MAX_ENTRIES = 2048
+# A resend this long after the answer is a new visit, not an impatient retry.
+_REGENERATE_WINDOW_S = 600
+# Past this, a pending turn says nothing about the next one: drop it.
+_MAX_AGE_S = 24 * 3600
 
 # Anchored: the phrase must start the turn, so "why didn't work-stealing scale"
 # is not a correction.
@@ -40,12 +45,13 @@ class PendingTurn:
     model: str
     bucket: str
     stakes: str
-    last_turn: str
+    at: float  # tracker clock (monotonic) when the answer was observed
 
 
 class TurnTracker:
-    def __init__(self, cap: int = _MAX_ENTRIES) -> None:
+    def __init__(self, cap: int = _MAX_ENTRIES, clock=time.monotonic) -> None:
         self._cap = cap
+        self._clock = clock
         self._lock = threading.Lock()
         self._data: OrderedDict[str, PendingTurn] = OrderedDict()
 
@@ -55,17 +61,20 @@ class TurnTracker:
         """Outcome of the previous answered turn, consuming it; None if unknown."""
         if not messages or messages[-1].get("role") != "user":
             return None  # a tool-loop round, not a new user turn
+        if len(messages) >= 2 and messages[-2].get("role") == "tool":
+            return None  # a real new turn follows an assistant message
         turns = _user_turns(messages)
         if not turns:
             return None
+        now = self._clock()
         with self._lock:
-            same = self._data.get(_key(user, turns))
-            if same is not None and same.last_turn == turns[-1]:
-                del self._data[_key(user, turns)]
-                return same, "reject", "regenerate"
-            prev_key = _key(user, turns[:-1])
-            prev = self._data.pop(prev_key, None)
-        if prev is None:
+            same = self._data.pop(_key(user, turns), None)
+            if same is not None:
+                if now - same.at < _REGENERATE_WINDOW_S:
+                    return same, "reject", "regenerate"
+                return None  # too late to be a retry; dropped
+            prev = self._data.pop(_key(user, turns[:-1]), None)
+        if prev is None or now - prev.at > _MAX_AGE_S:
             return None
         if followup == "reask":
             return prev, "reject", "llm"
@@ -81,7 +90,7 @@ class TurnTracker:
             return
         key = _key(user, turns)
         with self._lock:
-            self._data[key] = PendingTurn(model, bucket, stakes, turns[-1])
+            self._data[key] = PendingTurn(model, bucket, stakes, self._clock())
             self._data.move_to_end(key)
             while len(self._data) > self._cap:
                 self._data.popitem(last=False)
