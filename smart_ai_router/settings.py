@@ -907,10 +907,11 @@ SPECS: tuple[SettingSpec, ...] = (
         env="SMART_ROUTER_EXPLORE_MARGIN",
         type="float",
         default=0.05,
-        label="Exploration price margin",
+        label="Exploration score margin",
         group="Routing",
-        help="How much cheaper (as a fraction of the incumbent's price, e.g. 0.05 "
-        "is 5%) an unproven model must be to be worth exploring. Only used when "
+        help="How far below the capability bar (on the 0-1 score scale, e.g. 0.05) "
+        "an unproven model that is cheaper than the normal pick may score and "
+        "still be tried. A score distance, not a price fraction. Only used when "
         "exploration is on.",
         validate=_reject_negative,
     ),

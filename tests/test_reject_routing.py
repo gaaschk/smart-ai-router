@@ -65,8 +65,8 @@ def test_smoothed_rate_breaks_a_price_tie():
     roomy = _m("a-roomy", 2, 1.0, 0.90)
     tight = _m("b-tight", 2, 1.0, 0.70)
     assert _pick([roomy, tight]).model == "a-roomy"
-    # smoothed: a-roomy (2+1)/(0+10)=0.30, b-tight (0+1)/(10+10)=0.05
-    d = _pick([roomy, tight], rejects={"a-roomy": (2, 0), "b-tight": (0, 10)})
+    # smoothed: a-roomy (3+1)/(10+10)=0.20, b-tight (0+1)/(10+10)=0.05
+    d = _pick([roomy, tight], rejects={"a-roomy": (3, 10), "b-tight": (0, 10)})
     assert d.model == "b-tight"
 
 
@@ -126,5 +126,18 @@ def test_smoothed_rate_breaks_a_tie_under_cost_quality_bias(monkeypatch):
     a = _m("a-model", 2, 1.0, 0.80)
     b = _m("b-model", 2, 1.0, 0.80)
     assert _pick([a, b]).model == "a-model"
-    d = _pick([a, b], rejects={"a-model": (2, 0), "b-model": (0, 10)})
+    d = _pick([a, b], rejects={"a-model": (3, 10), "b-model": (0, 10)})
     assert d.model == "b-model"
+
+
+def test_no_explore_when_nothing_qualifies():
+    # Closest fit 0.01 under the bar; U is cheaper and inside the window but weaker.
+    near = _m("near", 3, 3.0, 0.67)
+    d = _pick([near, U], explore=True)
+    assert d.model == "near" and not d.explored and not d.qualified
+
+
+def test_no_explore_beside_a_free_pick():
+    free = _m("free", 0, 0.0, 0.80)
+    d = _pick([free, U], explore=True)
+    assert d.model == "free" and not d.explored

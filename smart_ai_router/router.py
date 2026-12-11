@@ -758,7 +758,10 @@ def _select(
         )
         pick, is_qualified, n_qualified = eligible[0], False, 0
 
-    if explore:
+    # Only beside a qualified pick: when nothing clears the bar, the closest fit
+    # is already the best guess, and trading it for a cheaper, weaker one isn't
+    # exploring.
+    if explore and is_qualified:
         # Give an unproven model just under the bar a turn, so a cheap model that
         # never clears a bar on paper can still earn a record. Strictly cheaper
         # than the normal pick, so exploring never costs more.
