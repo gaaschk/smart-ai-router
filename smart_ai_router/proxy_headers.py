@@ -39,6 +39,7 @@ def build_routing_headers(
     routing_decision_explanation: str,
     underqualified: bool,
     canary_used: bool,
+    explored: bool = False,
 ) -> Dict[str, str]:
     """Return the dict of X-… headers matching previous proxy behaviour."""
 
@@ -60,4 +61,6 @@ def build_routing_headers(
     }
     if canary_used:
         headers["X-Canary"] = "true"
+    if explored:
+        headers["X-Explore"] = "true"
     return headers

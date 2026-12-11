@@ -129,6 +129,24 @@ class SqliteStore(MatrixStore):
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_usage_user_ts ON usage_log (user, ts)"
             )
+            # One row per answered turn: did the user re-ask (reject) or move on.
+            self._conn.execute("""
+                CREATE TABLE IF NOT EXISTS turn_outcome (
+                    id      INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts      TEXT DEFAULT '',
+                    user    TEXT DEFAULT '',
+                    model   TEXT DEFAULT '',
+                    bucket  TEXT DEFAULT '',
+                    stakes  TEXT DEFAULT '',
+                    outcome TEXT DEFAULT '',
+                    source  TEXT DEFAULT '',
+                    explored INTEGER DEFAULT 0
+                )
+            """)
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_turn_outcome_bucket_ts "
+                "ON turn_outcome (bucket, ts)"
+            )
             self._conn.execute("""
                 CREATE TABLE IF NOT EXISTS model_failures (
                     id             INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -391,6 +409,7 @@ class SqliteStore(MatrixStore):
             for _usage_col, _usage_decl in (
                 ("tools_offered", "INTEGER DEFAULT 0"),
                 ("tool_stalled", "INTEGER DEFAULT 0"),
+                ("explored", "INTEGER DEFAULT 0"),
             ):
                 try:
                     self._conn.execute(
@@ -398,6 +417,14 @@ class SqliteStore(MatrixStore):
                     )
                 except sqlite3.OperationalError:
                     pass  # already exists
+            # Additive migration: was the answered turn an explored pick. 0 for
+            # older rows, which predate exploration being recorded.
+            try:
+                self._conn.execute(
+                    "ALTER TABLE turn_outcome ADD COLUMN explored INTEGER DEFAULT 0"
+                )
+            except sqlite3.OperationalError:
+                pass  # already exists
             # Additive migration: whether the admin identity may see this thread.
             # DEFAULT 1 backfills every existing chat as shared, which is both the
             # product default and the only honest read of history written before the
@@ -811,8 +838,9 @@ class SqliteStore(MatrixStore):
                     ts, kind, user, key_prefix, routed_model, domain, complexity,
                     prompt_tokens, completion_tokens, cost_usd, status,
                     tokens_estimated, profile_json, classifier, latency_ms,
-                    tools_offered, tool_stalled, modality, requested_model, escalated
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    tools_offered, tool_stalled, modality, requested_model, escalated,
+                    explored
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     ts,
                     usage.kind or _PROXY_KIND,
@@ -836,11 +864,53 @@ class SqliteStore(MatrixStore):
                     else "",
                     usage.requested_model,
                     1 if usage.escalated else 0,
+                    1 if usage.explored else 0,
                 ),
             )
             self._conn.commit()
         self._blend_throughput(usage)
         self._blend_tool_health(usage)
+
+    def record_turn_outcome(
+        self,
+        *,
+        user: str,
+        model: str,
+        bucket: str,
+        stakes: str,
+        outcome: str,
+        source: str,
+        explored: bool = False,
+    ) -> None:
+        if outcome not in ("reject", "moved_on"):
+            raise ValueError(f"outcome must be 'reject' or 'moved_on', got {outcome!r}")
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO turn_outcome "
+                "(ts, user, model, bucket, stakes, outcome, source, explored) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (
+                    _utcnow_iso(),
+                    user,
+                    model,
+                    bucket,
+                    stakes,
+                    outcome,
+                    source,
+                    1 if explored else 0,
+                ),
+            )
+            self._conn.commit()
+
+    def reject_counts(self, bucket: str, since_ts: str) -> dict[str, tuple[int, int]]:
+        """model -> (rejects, n) for one bucket since since_ts."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT model, SUM(outcome='reject') AS rejects, COUNT(*) AS n "
+                "FROM turn_outcome WHERE bucket=? AND ts>=? GROUP BY model",
+                (bucket, since_ts or ""),
+            ).fetchall()
+        return {r["model"]: (int(r["rejects"] or 0), int(r["n"])) for r in rows}
 
     def _blend_throughput(self, usage: UsageRecord) -> None:
         """Fold this call's delivered tokens/sec into the model's running average.
@@ -1197,6 +1267,16 @@ class SqliteStore(MatrixStore):
                 f"(user || ' · ' || key_prefix) AS key, {_sums}",
                 "GROUP BY user, key_prefix ORDER BY cost_usd DESC, requests DESC",
             )
+            # `where` is fixed SQL ("WHERE ts >= ?" [+ " AND user = ?"]); values bind.
+            by_reject_rows = self._conn.execute(
+                "SELECT model, bucket, COUNT(*) AS n, "  # nosec B608
+                "SUM(outcome='reject') AS rejects, "
+                "SUM(explored) AS explored_n, "
+                "SUM(explored AND outcome='reject') AS explored_rejects "
+                "FROM turn_outcome "
+                f"{where} GROUP BY model, bucket ORDER BY n DESC, model, bucket",
+                params,
+            ).fetchall()
             oh_total = _agg(_sums, overhead=True)[0]
             oh_by_kind = _agg(
                 f"kind AS key, {_sums}",
@@ -1232,6 +1312,23 @@ class SqliteStore(MatrixStore):
             # clause above already scopes every aggregate to `user` when one
             # is given, so a per-user key only ever sees its own key(s) here.
             "by_key": _keyed(by_key),
+            "by_reject": [
+                {
+                    "model": r["model"],
+                    "bucket": r["bucket"],
+                    "n": r["n"],
+                    "rejects": r["rejects"] or 0,
+                    "moved_on": r["n"] - (r["rejects"] or 0),
+                    "reject_rate": (r["rejects"] or 0) / r["n"],
+                    # Same prior as the router's tiebreak: (rejects+1)/(n+10).
+                    "smoothed_rate": ((r["rejects"] or 0) + 1) / (r["n"] + 10),
+                    # Turns answered by an explored pick, so exploration's own
+                    # reject rate can be read apart from the normal picks'.
+                    "explored_n": r["explored_n"] or 0,
+                    "explored_rejects": r["explored_rejects"] or 0,
+                }
+                for r in by_reject_rows
+            ],
             "overhead": {
                 "totals": _row(oh_total),
                 "by_kind": _keyed(oh_by_kind),
@@ -1845,6 +1942,7 @@ class SqliteStore(MatrixStore):
             latency_ms=int(cls._num_column(row, "latency_ms")),
             tools_offered=cls._bool_column(row, "tools_offered"),
             tool_stalled=cls._bool_column(row, "tool_stalled"),
+            explored=cls._bool_column(row, "explored"),
         )
 
     @staticmethod

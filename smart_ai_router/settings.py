@@ -838,6 +838,84 @@ SPECS: tuple[SettingSpec, ...] = (
         validate=_reject_negative,
     ),
     SettingSpec(
+        key="reject_routing",
+        env="SMART_ROUTER_REJECT_ROUTING",
+        type="bool",
+        default=True,
+        label="Route on reject rate",
+        group="Routing",
+        help="Use each model's reject rate, per request type, as a qualification "
+        "ceiling and a tiebreak. A reject is a re-ask: the user sent a follow-up "
+        "that redoes the same request, which says the previous answer missed. A "
+        "conversation that simply ends counts as neither a reject nor a move-on, "
+        "since silence could mean satisfied or gone. Off disables both the "
+        "ceiling and the tiebreak (exploration is governed by its own setting).",
+    ),
+    SettingSpec(
+        key="max_reject_rate",
+        env="SMART_ROUTER_MAX_REJECT_RATE",
+        type="int",
+        default=20,
+        label="Max reject rate (%)",
+        group="Routing",
+        help="A model whose reject rate in a request type is above this is skipped "
+        "for that type. Only applies once the model has at least 'Min outcomes' "
+        "outcomes (rejects plus move-ons) in that request type; below that it is "
+        "unproven and exempt, so new models are never shut out before they have "
+        "had a fair trial.",
+        validate=_reject_outside_percent,
+    ),
+    SettingSpec(
+        key="reject_min_outcomes",
+        env="SMART_ROUTER_REJECT_MIN_OUTCOMES",
+        type="int",
+        default=20,
+        label="Min outcomes before the reject ceiling applies",
+        group="Routing",
+        help="How many outcomes (rejects plus move-ons; silence is not counted) a "
+        "model needs in a request type before its reject rate is trusted enough "
+        "to enforce the max reject rate. Below this the model is unproven and "
+        "exempt from the ceiling.",
+        validate=_reject_negative,
+    ),
+    SettingSpec(
+        key="reject_window_days",
+        env="SMART_ROUTER_REJECT_WINDOW_DAYS",
+        type="int",
+        default=30,
+        label="Reject-rate window (days)",
+        group="Routing",
+        help="Only outcomes from the last this-many days count toward a model's "
+        "reject rate, so a model that improved (or regressed) is judged on "
+        "recent behaviour rather than its whole history.",
+        validate=_reject_negative,
+    ),
+    SettingSpec(
+        key="explore_percent",
+        env="SMART_ROUTER_EXPLORE_PERCENT",
+        type="int",
+        default=5,
+        label="Exploration share (%)",
+        group="Routing",
+        help="Share of requests sent to a cheaper, still-unproven model so it can "
+        "earn outcomes and a reject rate. 0 turns exploration off. Exploration "
+        "never happens on high-stakes requests, whatever this is set to.",
+        validate=_reject_outside_percent,
+    ),
+    SettingSpec(
+        key="explore_margin",
+        env="SMART_ROUTER_EXPLORE_MARGIN",
+        type="float",
+        default=0.05,
+        label="Exploration score margin",
+        group="Routing",
+        help="How far below the capability bar (on the 0-1 score scale, e.g. 0.05) "
+        "an unproven model that is cheaper than the normal pick may score and "
+        "still be tried. A score distance, not a price fraction. Only used when "
+        "exploration is on.",
+        validate=_reject_negative,
+    ),
+    SettingSpec(
         key="tool_probe_max_cost",
         env="SMART_ROUTER_TOOL_PROBE_MAX_COST",
         type="int",

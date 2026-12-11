@@ -216,6 +216,20 @@ class UsageGroupRow(UsageBucket):
     key: str = ""
 
 
+class RejectRow(BaseModel):
+    """Re-ask counts for one model in one request-type bucket."""
+
+    model: str
+    bucket: str
+    n: int
+    rejects: int
+    moved_on: int
+    reject_rate: float
+    smoothed_rate: float
+    explored_n: int = 0
+    explored_rejects: int = 0
+
+
 class UsageOverhead(BaseModel):
     """The router's own spend: prompt classification, the refine pass, model
     profiling. Separate from the user-traffic aggregates because it is not user
@@ -255,6 +269,10 @@ class UsageSummaryResponse(BaseModel):
             "when one identity holds several keys (e.g. one per device/"
             "integration) and needs to tell them apart."
         ),
+    )
+    by_reject: list[RejectRow] = Field(
+        default_factory=list,
+        description="re-ask (reject) rate per model and request-type bucket",
     )
     overhead: UsageOverhead = Field(default_factory=UsageOverhead)
 

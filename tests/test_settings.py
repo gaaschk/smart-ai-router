@@ -137,6 +137,16 @@ def test_numeric_specs_reject_negatives():
     assert _settings.normalize("public_max_tier", 0) == "0"
 
 
+def test_reject_percentages_must_be_0_to_100():
+    _bound_router()
+    for key in ("max_reject_rate", "explore_percent"):
+        for bad in (-1, 101):
+            with pytest.raises(ValueError):
+                _settings.normalize(key, bad)
+        assert _settings.normalize(key, 100) == "100"
+        assert _settings.normalize(key, 0) == "0"
+
+
 def test_apply_requires_bound_store():
     _settings.bind_store(None)
     with pytest.raises(RuntimeError):
@@ -339,3 +349,24 @@ def test_a_healthy_classifier_pin_produces_no_advisory(monkeypatch):
         ).json()["settings"]
     }
     assert rows["classifier_model"]["warning"] == ""
+
+
+def test_reject_routing_defaults_and_validation(monkeypatch):
+    for k in (
+        "REJECT_ROUTING",
+        "MAX_REJECT_RATE",
+        "REJECT_MIN_OUTCOMES",
+        "REJECT_WINDOW_DAYS",
+        "EXPLORE_PERCENT",
+        "EXPLORE_MARGIN",
+    ):
+        monkeypatch.delenv(f"SMART_ROUTER_{k}", raising=False)
+    _bound_router()
+    assert _settings.get_bool("reject_routing") is True
+    assert _settings.get_int("max_reject_rate") == 20
+    assert _settings.get_int("reject_min_outcomes") == 20
+    assert _settings.get_int("reject_window_days") == 30
+    assert _settings.get_int("explore_percent") == 5
+    assert _settings.get("explore_margin") == 0.05
+    with pytest.raises(ValueError):
+        _settings.apply({"max_reject_rate": "x"})

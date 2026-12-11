@@ -20,6 +20,7 @@ profile, which reproduces the old single-bar behavior exactly.
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
@@ -194,7 +195,10 @@ def _cost_quality_bias() -> float:
 
 
 def _rank_by_bias(
-    pool: list[ModelSpec], requirements: dict[str, float], bias: float
+    pool: list[ModelSpec],
+    requirements: dict[str, float],
+    bias: float,
+    smoothed: Callable[[ModelSpec], float] | None = None,
 ) -> list[ModelSpec]:
     """Order `pool` by a blend of price and headroom, cheapest-leaning at low bias.
 
@@ -214,14 +218,18 @@ def _rank_by_bias(
     top_price = max(_price(s) for s in pool)
     log_ceiling = math.log1p(top_price) or 1.0
 
-    def score(spec: ModelSpec) -> tuple[float, str]:
+    def score(spec: ModelSpec) -> tuple:
         cheapness = math.log1p(_price(spec)) / log_ceiling
         shortfall = 1.0 - (
             _margin(spec, requirements) / top_margin if top_margin else 1.0
         )
         # `spec.value` keeps the order stable when two models score identically,
-        # which is common among the free local models.
-        return ((1.0 - bias) * cheapness + bias * shortfall, spec.value)
+        # which is common among the free local models. The smoothed reject rate,
+        # when routing on it, breaks the tie before the name does.
+        blend = (1.0 - bias) * cheapness + bias * shortfall
+        if smoothed is None:
+            return (blend, spec.value)
+        return (blend, smoothed(spec), spec.value)
 
     return sorted(pool, key=score)
 
@@ -270,6 +278,14 @@ class RouteDecision:
     # is the only case where the router knowingly declines the cheapest qualified
     # model, and a bill that went up for no visible reason is the kind of thing an
     # operator should be able to read off the decision.
+    reject_excluded: int = 0
+    # Qualified models removed for a raw reject rate over max_reject_rate, once
+    # they have reject_min_outcomes turns in this bucket. Same reason as above.
+    explored: bool = False
+    # Picked as an unproven cheaper model near the bar, not as the normal pick.
+    explore_window: float = 0.0  # how far under the bar an explored pick may be
+    max_reject_pct: int = 0
+    pick_rejects: tuple[int, int] = (0, 0)  # (rejects, n) for the pick
 
     def shortfalls(self) -> dict[str, tuple[float, float]]:
         """field → (required, actual) for every field the pick falls short on."""
@@ -281,6 +297,13 @@ class RouteDecision:
 
     def explain(self) -> str:
         """One line naming the binding constraint, for logs and the UI badge."""
+        if self.explored:
+            # Not a fallback: the normal pick cleared the bar, so the "no model
+            # clears every bar" wording would be false here.
+            return (
+                "exploring an unproven cheaper model "
+                f"(within {self.explore_window:.2f} of the bar)"
+            ) + self._agentic_clause()
         if self.qualified:
             if not self.requirements:
                 return "no capability constraints" + self._agentic_clause()
@@ -293,6 +316,12 @@ class RouteDecision:
                 f"{binding} needed {self.requirements[binding]:.2f}, "
                 f"has {self.scores.get(binding, 0.0):.2f}"
             ) + self._agentic_clause()
+        if not self.shortfalls():
+            # Capable on paper; only the reject ceiling kept it out.
+            return (
+                "every qualified model is rejected too often; "
+                "least-rejected picked" + self._agentic_clause()
+            )
         gaps = ", ".join(
             f"{f} needed {req:.2f}, best available has {actual:.2f}"
             for f, (req, actual) in self.shortfalls().items()
@@ -316,6 +345,15 @@ class RouteDecision:
                 f"; {self.output_deprioritized} cheaper but capped too low to "
                 "finish a document"
             )
+        if self.reject_excluded:
+            clauses += (
+                f"; {self.reject_excluded} skipped as rejected too often "
+                f"(max {self.max_reject_pct}%)"
+            )
+        rejects, n = self.pick_rejects
+        if n:
+            short = self.model.rsplit("/", 1)[-1]
+            clauses += f"; {short} {rejects / n:.0%} reject (n={n})"
         return clauses
 
 
@@ -331,6 +369,8 @@ def select(
     scope: ModelScope | None = None,
     thresholds: dict[str, float] | None = None,
     agent_mode: bool = False,
+    rejects: dict[str, tuple[int, int]] | None = None,
+    explore: bool = False,
 ) -> RouteDecision:
     """Pick the cheapest model qualified on every field the prompt demands.
 
@@ -369,6 +409,8 @@ def select(
         scope=scope,
         thresholds=thresholds,
         agent_mode=agent_mode,
+        rejects=rejects,
+        explore=explore,
     )
 
 
@@ -385,6 +427,8 @@ def select_from(
     thresholds: dict[str, float] | None = None,
     agent_mode: bool = False,
     allow_explicit_only: bool = False,
+    rejects: dict[str, tuple[int, int]] | None = None,
+    explore: bool = False,
 ) -> RouteDecision:
     """select() against an explicit candidate list instead of a store.
 
@@ -408,6 +452,8 @@ def select_from(
         thresholds=thresholds,
         agent_mode=agent_mode,
         allow_explicit_only=allow_explicit_only,
+        rejects=rejects,
+        explore=explore,
     )
 
 
@@ -427,6 +473,8 @@ def _select(
     thresholds: dict[str, float] | None = None,
     agent_mode: bool = False,
     allow_explicit_only: bool = False,
+    rejects: dict[str, tuple[int, int]] | None = None,
+    explore: bool = False,
 ) -> RouteDecision:
     """The matcher, against an explicit {field: minimum score} map.
 
@@ -451,6 +499,15 @@ def _select(
     # Stored as a percentage in settings (a floor of "70" reads better than "0.7"
     # in the UI) and compared against the 0..1 average.
     min_tool_health: float = max(0.0, _settings.get_int("min_tool_health") / 100.0)
+    # Reject-rate routing. `rejects` is {decision.model: (rejects, n)} for this
+    # request's bucket; None means no data, so every model counts as unproven.
+    # The switch gates the ceiling and the tiebreak only — exploration is the
+    # caller's call (it already gated `explore` on stakes, user and coin flip).
+    on_rejects = rejects is not None and _settings.get_bool("reject_routing")
+    max_reject_pct = max(0, _settings.get_int("max_reject_rate"))
+    min_outcomes = max(1, _settings.get_int("reject_min_outcomes"))
+    counts = rejects or {}
+    reject_excluded = 0
     agentic_excluded = 0
     slow_excluded = 0
     output_deprioritized = 0
@@ -611,8 +668,30 @@ def _select(
             + ". Run sync() to populate the matrix."
         )
 
+    def _roomy(spec: ModelSpec) -> bool:
+        # Unknown ceiling (0, every local model) counts as roomy; see below.
+        return spec.max_output <= 0 or spec.max_output >= min_output
+
+    def _counts(spec: ModelSpec) -> tuple[int, int]:
+        return counts.get(spec.value, (0, 0))
+
+    def _smoothed(spec: ModelSpec) -> float:
+        # Laplace-style prior: no data reads as 10%, so one early reject doesn't
+        # bury a model and one early pass doesn't crown it.
+        r, n = _counts(spec)
+        return (r + 1) / (n + 10)
+
+    def _over_ceiling(spec: ModelSpec) -> bool:
+        # The raw rate, and only once there is enough of it to mean something.
+        r, n = _counts(spec)
+        return n >= min_outcomes and r / n > max_reject_pct / 100
+
     def _decision(
-        spec: ModelSpec, qualified: bool, qualified_count: int
+        spec: ModelSpec,
+        qualified: bool,
+        qualified_count: int,
+        explored: bool = False,
+        explore_window: float = 0.0,
     ) -> RouteDecision:
         return RouteDecision(
             model=spec.value,
@@ -624,6 +703,11 @@ def _select(
             agentic_excluded=agentic_excluded,
             slow_excluded=slow_excluded,
             output_deprioritized=output_deprioritized,
+            reject_excluded=reject_excluded,
+            explored=explored,
+            explore_window=explore_window,
+            max_reject_pct=max_reject_pct,
+            pick_rejects=_counts(spec),
         )
 
     # Qualified = clears the bar on EVERY named field. Cheapest wins — by tier,
@@ -631,6 +715,12 @@ def _select(
     # that cost the same are separated by how comfortably they clear, rather than
     # a field score deciding which of two different prices gets paid.
     qualified = [spec for spec in eligible if _margin(spec, requirements) >= 0]
+    if on_rejects:
+        # Out of `qualified` only: the model stays eligible, so if this empties
+        # the pool the closest-fit fallback below can still pick it.
+        kept = [s for s in qualified if not _over_ceiling(s)]
+        reject_excluded = len(qualified) - len(kept)
+        qualified = kept
     if qualified:
         # For a document, prefer a model that can actually emit one. A ranking
         # preference rather than a filter, and deliberately so: it costs money —
@@ -640,9 +730,7 @@ def _select(
         # models on no evidence.
         roomy = qualified
         if min_output > 0:
-            spacious = [
-                s for s in qualified if s.max_output <= 0 or s.max_output >= min_output
-            ]
+            spacious = [s for s in qualified if _roomy(s)]
             if spacious:
                 output_deprioritized = len(qualified) - len(spacious)
                 roomy = spacious
@@ -651,18 +739,65 @@ def _select(
         # and would reorder within a tier even at bias 0.
         bias = _cost_quality_bias()
         if bias <= 0:
+            # The smoothed reject rate sits between price and margin; a constant
+            # when not routing on rejects, so the old order is untouched.
             roomy.sort(
-                key=lambda s: (s.cost, _price(s), -_margin(s, requirements), s.value)
+                key=lambda s: (
+                    s.cost,
+                    _price(s),
+                    _smoothed(s) if on_rejects else 0.0,
+                    -_margin(s, requirements),
+                    s.value,
+                )
             )
         else:
-            roomy = _rank_by_bias(roomy, requirements, bias)
-        return _decision(roomy[0], True, len(qualified))
+            roomy = _rank_by_bias(
+                roomy, requirements, bias, _smoothed if on_rejects else None
+            )
+        pick, is_qualified, n_qualified = roomy[0], True, len(qualified)
+    else:
+        # Nothing is genuinely qualified. Take the model that falls shortest on
+        # the binding field — cost is only a tiebreak here, because at this point
+        # the question is capability, not price. Margins above the bar all count
+        # as 0: when the reject ceiling emptied the pool, every capable model ties
+        # on capability and the least-rejected, then cheapest, one wins.
+        eligible.sort(
+            key=lambda s: (
+                -min(_margin(s, requirements), 0.0),
+                _smoothed(s) if on_rejects else 0.0,
+                s.cost,
+                _price(s),
+                s.value,
+            )
+        )
+        pick, is_qualified, n_qualified = eligible[0], False, 0
 
-    # Nothing is genuinely qualified. Take the model that falls shortest on the
-    # binding field — cost is only a tiebreak here, because at this point the
-    # question is capability, not price.
-    eligible.sort(key=lambda s: (-_margin(s, requirements), s.cost, _price(s), s.value))
-    return _decision(eligible[0], False, 0)
+    # Only beside a qualified pick: when nothing clears the bar, the closest fit
+    # is already the best guess, and trading it for a cheaper, weaker one isn't
+    # exploring.
+    if explore and is_qualified:
+        # Give an unproven model just under the bar a turn, so a cheap model that
+        # never clears a bar on paper can still earn a record. Strictly cheaper
+        # than the normal pick, so exploring never costs more.
+        # When the normal pick has room for a whole document, so must the explored
+        # one — the same output-room preference the qualified pool got above.
+        window = float(_settings.get("explore_margin"))
+        ceiling = _price(pick)
+        need_room = min_output > 0 and _roomy(pick)
+        unproven = [
+            s
+            for s in eligible
+            if _margin(s, requirements) >= -window
+            and _price(s) < ceiling
+            and _counts(s)[1] < min_outcomes
+            and (not need_room or _roomy(s))
+        ]
+        if unproven:
+            cheapest = min(unproven, key=lambda s: (_price(s), s.cost, s.value))
+            return _decision(
+                cheapest, False, n_qualified, explored=True, explore_window=window
+            )
+    return _decision(pick, is_qualified, n_qualified)
 
 
 def route(

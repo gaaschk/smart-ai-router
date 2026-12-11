@@ -40,6 +40,7 @@ from smart_ai_router import overhead as _overhead
 from smart_ai_router import ops_shadow
 from smart_ai_router import profile_cache as _profile_cache
 from smart_ai_router import public_access as _public
+from smart_ai_router import rejects as _rejects
 from smart_ai_router import self_signup as _signup
 from smart_ai_router import settings as _settings
 from smart_ai_router.agent_loop import run_agent_loop
@@ -979,6 +980,7 @@ def _log_usage(
                 routed_model=routed_model,
                 requested_model=getattr(request.state, "requested_model", ""),
                 escalated=getattr(request.state, "usage_escalated", False),
+                explored=getattr(request.state, "usage_explored", False),
                 domain=domain,
                 complexity=complexity,
                 modality=getattr(request.state, "usage_modality", "text"),
@@ -1440,6 +1442,36 @@ async def chat_completions(request: Request):
             )
     explicit_family = bool(pool_pin and pool_pin in explicit_only_patterns())
     explicit_request = exact_model is not None or explicit_family
+
+    # Reject-rate learning: did this turn re-ask the previous answer? Only for a
+    # known caller whose model the router chose - an anonymous session or a named
+    # model says nothing about how the pool picks. Store trouble never fails the
+    # request; the outcome is lost, the reply is not.
+    tracks = bool(user) and not is_anon and not explicit_request
+    bucket = _rejects.bucket_of(profile)
+    if tracks:
+        # A cached profile carries the followup of the turn that stored it.
+        from_cache = classifier_used.endswith(_profile_cache.CACHE_LABEL_SUFFIX)
+        try:
+            got = _rejects.tracker.resolve(
+                user,
+                messages,
+                followup="new" if from_cache else profile.followup,
+                cached=from_cache,
+            )
+            if got is not None:
+                prev, outcome, source = got
+                cr.record_turn_outcome(
+                    user=user,
+                    model=prev.model,
+                    bucket=prev.bucket,
+                    stakes=prev.stakes,
+                    outcome=outcome,
+                    source=source,
+                    explored=prev.explored,
+                )
+        except Exception as exc:  # noqa: BLE001 - best-effort
+            print(f"[proxy] turn outcome not recorded: {exc}", file=sys.stderr)
     if exact_model is not None:
         candidates = [exact_model]
     elif is_orchestrator:
@@ -1487,6 +1519,14 @@ async def chat_completions(request: Request):
         scope=scope,
         agent_mode=agent_mode or is_orchestrator,
     )
+    if _settings.get_bool("reject_routing") and not explicit_request:
+        since = _dt.datetime.now(_dt.timezone.utc) - _dt.timedelta(
+            days=_settings.get_int("reject_window_days")
+        )
+        try:
+            route_kw["rejects"] = cr.reject_counts(bucket, since_ts=since.isoformat())
+        except Exception as exc:  # noqa: BLE001 - route without them
+            print(f"[proxy] reject counts unavailable: {exc}", file=sys.stderr)
     # A named challenger takes its share of orchestrator traffic - but only if it
     # would have been picked on the merits. Routed through the same select_from as
     # the pool, so scope, the tool/vision/structured requirements, the context
@@ -1557,9 +1597,10 @@ async def chat_completions(request: Request):
         *,
         apply_circuits: bool = True,
         routing_profile: PromptProfile = profile,
+        explore: bool = False,
     ):
         blocked = circuit_exclusions() if apply_circuits else set()
-        kw = {**route_kw, "exclude": (exclude | blocked) or None}
+        kw = {**route_kw, "exclude": (exclude | blocked) or None, "explore": explore}
         return (
             cr.select(routing_profile, **kw)
             if candidates is None
@@ -1573,13 +1614,26 @@ async def chat_completions(request: Request):
         window_s=_settings.get_int("failure_cooldown_minutes") * 60, min_failures=2
     )
 
-    def _pick_available(routing_profile: PromptProfile):
+    def _pick_available(routing_profile: PromptProfile, *, explore: bool = False):
         try:
-            return _pick(cooling, routing_profile=routing_profile), cooling
+            return _pick(
+                cooling, routing_profile=routing_profile, explore=explore
+            ), cooling
         except RuntimeError:
             if not cooling:
                 raise
-            return _pick(set(), routing_profile=routing_profile), set()
+            return _pick(set(), routing_profile=routing_profile, explore=explore), set()
+
+    # Now and then try a cheaper, unproven model near the bar so it can earn a
+    # record. Never on high stakes, a pinned vendor or named model, the canary's
+    # turn, or for a caller whose outcome won't be tracked (nothing to learn).
+    explore = (
+        tracks
+        and profile.stakes != "high"
+        and not pool_pin
+        and not canary_used
+        and random.random() * 100 < _settings.get_int("explore_percent")
+    )
 
     shadow_kind = (
         "orchestrator"
@@ -1590,7 +1644,7 @@ async def chat_completions(request: Request):
     )
     try:
         if decision is None:
-            decision, _ = _pick_available(profile)
+            decision, _ = _pick_available(profile, explore=explore)
     except RuntimeError as exc:
         # Diagnose with the same pool/scope/capabilities but no circuit filter.
         # This is selection only: never dispatch to the blocked provider. An
@@ -1615,6 +1669,7 @@ async def chat_completions(request: Request):
         raise HTTPException(status_code=status, detail=str(exc))
     routed_model = decision.model
     request.state.routed_model = routed_model
+    request.state.usage_explored = decision.explored
     trace_event(
         request,
         "model_selected",
@@ -1653,6 +1708,7 @@ async def chat_completions(request: Request):
             outcome=outcome,
             actual_model=routed_model,
             actual_qualified=decision.qualified,
+            explored=decision.explored,
             keyword_model=comparison.model if comparison else None,
             keyword_qualified=comparison.qualified if comparison else None,
             comparison_ms=round((time.monotonic() - started) * 1000),
@@ -1706,7 +1762,12 @@ async def chat_completions(request: Request):
     # closest miss rather than a qualified model. This is the case the old router
     # could not even detect, and the case the fabricated-regulatory-answer came
     # from: the honest move is to say so up front, not to answer confidently.
-    underqualified = not decision.qualified
+    # An explored pick sits under the bar on purpose; that is not an escalation.
+    # Nor is a fallback whose only cause was the reject ceiling: the pick clears
+    # every capability bar, so there is no gap to warn about.
+    underqualified = (
+        not decision.qualified and not decision.explored and bool(decision.shortfalls())
+    )
 
     # Either condition earns the user a prepended caveat: one is about cost, the
     # other about how far to trust the answer.
@@ -1738,6 +1799,7 @@ async def chat_completions(request: Request):
     print(
         f"[proxy] {mode} ({classifier_used}) → {routed_model} (real: {real_model})"
         f"{' [CANARY]' if canary_used else ''}"
+        f"{' [EXPLORE]' if decision.explored else ''}"
         f"{' [ESCALATED]' if claude_tier else ''}"
         f"{' [UNDERQUALIFIED]' if underqualified else ''}",
         file=sys.stderr,
@@ -1873,6 +1935,7 @@ async def chat_completions(request: Request):
         routing_decision_explanation=decision.explain(),
         underqualified=underqualified,
         canary_used=canary_used,
+        explored=decision.explored,
     )
 
     if underqualified:
@@ -1903,6 +1966,26 @@ async def chat_completions(request: Request):
 
     tried: set[str] = set()
 
+    def _observe_answer() -> None:
+        """Remember who answered this turn, so the next one can judge it.
+
+        Called only once a reply came back, and read late so a failover's model
+        is the one remembered, not the one first picked.
+        """
+        if not tracks:
+            return
+        try:
+            _rejects.tracker.observe(
+                user,
+                messages,
+                model=routed_model,
+                bucket=bucket,
+                stakes=profile.stakes,
+                explored=bool(getattr(request.state, "usage_explored", False)),
+            )
+        except Exception as exc:  # noqa: BLE001 - best-effort
+            print(f"[proxy] turn not observed: {exc}", file=sys.stderr)
+
     def _fail_over(status: int, detail: str, *, attempted: bool = True) -> bool:
         """Record an attempted model failure, then re-point the request at the
         next-best model. False when failover is exhausted or off, in which case
@@ -1918,7 +2001,7 @@ async def chat_completions(request: Request):
         nxt = None
         if len(tried) <= _settings.get_int("failover_attempts"):
             try:
-                nxt = _pick(cooling | tried)
+                nxt = _pick(cooling | tried, explore=False)
             except RuntimeError:
                 nxt = None
         try:
@@ -1946,7 +2029,10 @@ async def chat_completions(request: Request):
             cr.provider_circuits.record_fallback(provider_for(failed))
         routed_model = nxt.model
         request.state.routed_model = routed_model
-        request.state.usage_escalated = not nxt.qualified or (
+        request.state.usage_explored = False
+        request.state.usage_escalated = (
+            not nxt.qualified and bool(nxt.shortfalls())
+        ) or (
             not (is_orchestrator or pool_pin or explicit_request)
             and "claude" in routed_model.lower()
         )
@@ -2049,6 +2135,7 @@ async def chat_completions(request: Request):
             return rec.id
 
         async def _agent_generator() -> AsyncIterator[bytes]:
+            failed = False
             yield b": smart-ai-router connected\n\n"
             if inject_note:
                 yield f"data: {json.dumps({'choices': [{'index': 0, 'delta': {'role': 'assistant', 'content': _ESCALATION_NOTE}, 'finish_reason': None}]})}\n\n".encode()
@@ -2063,7 +2150,12 @@ async def chat_completions(request: Request):
                 stream_model=_stream_model,
                 register_file=_register_file,
             ):
+                # The loop reports a provider failure as an error frame and ends
+                # normally; that turn was never answered, so it isn't observed.
+                failed = failed or chunk.startswith(b'data: {"error"')
                 yield chunk
+            if not failed:
+                _observe_answer()
 
         return StreamingResponse(
             _with_heartbeat(_agent_generator()),
@@ -2197,6 +2289,7 @@ async def chat_completions(request: Request):
                                     sent = True
                                     yield chunk
                                 drained = True
+                                _observe_answer()
                                 _record(resp.status_code)
                                 return
                     except CircuitUnavailable as exc:
@@ -2259,6 +2352,7 @@ async def chat_completions(request: Request):
                 raise HTTPException(status_code=resp.status_code, detail=resp.text)
             break
 
+        _observe_answer()
         data = resp.json()
         # Pulled out ahead of logging because the reply's tool calls are now part of
         # what gets recorded, not only part of what gets captured. `msg` is a
@@ -2297,4 +2391,6 @@ async def chat_completions(request: Request):
                 _schedule_gbrain_save_back(
                     user, gbrain_source, prompt_text, msg.get("content") or ""
                 )
+        if not request.state.usage_explored:  # failed over off the explored pick
+            routing_headers.pop("X-Explore", None)
         return JSONResponse(content=data, headers=routing_headers)

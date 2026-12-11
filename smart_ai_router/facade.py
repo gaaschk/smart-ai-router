@@ -84,6 +84,8 @@ class CapabilityRouter:
         exclude: set[str] | None = None,
         scope: ModelScope | None = None,
         agent_mode: bool = False,
+        rejects: dict[str, tuple[int, int]] | None = None,
+        explore: bool = False,
     ) -> RouteDecision:
         """Route on a full prompt profile, returning the decision *and why*.
 
@@ -102,6 +104,8 @@ class CapabilityRouter:
             scope=scope,
             thresholds=self._thresholds,
             agent_mode=agent_mode,
+            rejects=rejects,
+            explore=explore,
         )
 
     def select_from(
@@ -117,6 +121,8 @@ class CapabilityRouter:
         scope: ModelScope | None = None,
         agent_mode: bool = False,
         allow_explicit_only: bool = False,
+        rejects: dict[str, tuple[int, int]] | None = None,
+        explore: bool = False,
     ) -> RouteDecision:
         """select() over an explicit candidate pool instead of the whole store.
 
@@ -138,6 +144,8 @@ class CapabilityRouter:
             thresholds=self._thresholds,
             agent_mode=agent_mode,
             allow_explicit_only=allow_explicit_only,
+            rejects=rejects,
+            explore=explore,
         )
 
     # ── Capabilities ───────────────────────────────────────────────────────────
@@ -353,6 +361,30 @@ class CapabilityRouter:
 
     def record_usage(self, usage: UsageRecord) -> None:
         self._store.record_usage(usage)
+
+    def record_turn_outcome(
+        self,
+        *,
+        user: str,
+        model: str,
+        bucket: str,
+        stakes: str,
+        outcome: str,
+        source: str,
+        explored: bool = False,
+    ) -> None:
+        self._store.record_turn_outcome(
+            user=user,
+            model=model,
+            bucket=bucket,
+            stakes=stakes,
+            outcome=outcome,
+            source=source,
+            explored=explored,
+        )
+
+    def reject_counts(self, bucket: str, since_ts: str) -> dict[str, tuple[int, int]]:
+        return self._store.reject_counts(bucket, since_ts)
 
     def recent_usage(self, user: str, since_ts: str) -> list[UsageRecord]:
         return self._store.recent_usage(user, since_ts)

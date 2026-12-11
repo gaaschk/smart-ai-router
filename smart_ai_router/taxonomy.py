@@ -33,7 +33,7 @@ continuous score.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 # ── Fields ────────────────────────────────────────────────────────────────────
 # Each entry maps a field to (short label, legacy domain). The legacy domain is
@@ -157,6 +157,8 @@ STAKES: dict[str, float] = {"low": 0.0, "medium": 0.02, "high": 0.05}
 
 STAKES_KEYS = tuple(STAKES)
 
+FOLLOWUP_KEYS = ("new", "continue", "reask")
+
 # Cross-domain synthesis is harder than either domain alone — holding two
 # specialist frames at once is where generalists start producing plausible
 # nonsense. Applied when 2+ named fields are at specialist depth or deeper.
@@ -233,6 +235,9 @@ class PromptProfile:
     domains: tuple[DomainNeed, ...]
     demands: frozenset[str] = frozenset()
     stakes: str = "low"
+    # Triage's read of how this turn relates to the previous one; routing and
+    # profile identity ignore it.
+    followup: str = field(default="new", compare=False)
 
     # ── Derived requirements ──────────────────────────────────────────────────
 
@@ -415,8 +420,15 @@ def normalize_profile(raw: object) -> PromptProfile | None:
     if stakes not in STAKES:
         stakes = "low"
 
+    followup = str(raw.get("followup", "new")).strip().lower()
+    if followup not in FOLLOWUP_KEYS:
+        followup = "new"
+
     return PromptProfile(
-        domains=tuple(needs), demands=frozenset(demands), stakes=stakes
+        domains=tuple(needs),
+        demands=frozenset(demands),
+        stakes=stakes,
+        followup=followup,
     )
 
 
