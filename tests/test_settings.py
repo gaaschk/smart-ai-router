@@ -339,3 +339,24 @@ def test_a_healthy_classifier_pin_produces_no_advisory(monkeypatch):
         ).json()["settings"]
     }
     assert rows["classifier_model"]["warning"] == ""
+
+
+def test_reject_routing_defaults_and_validation(monkeypatch):
+    for k in (
+        "REJECT_ROUTING",
+        "MAX_REJECT_RATE",
+        "REJECT_MIN_OUTCOMES",
+        "REJECT_WINDOW_DAYS",
+        "EXPLORE_PERCENT",
+        "EXPLORE_MARGIN",
+    ):
+        monkeypatch.delenv(f"SMART_ROUTER_{k}", raising=False)
+    _bound_router()
+    assert _settings.get_bool("reject_routing") is True
+    assert _settings.get_int("max_reject_rate") == 20
+    assert _settings.get_int("reject_min_outcomes") == 20
+    assert _settings.get_int("reject_window_days") == 30
+    assert _settings.get_int("explore_percent") == 5
+    assert _settings.get("explore_margin") == 0.05
+    with pytest.raises(ValueError):
+        _settings.apply({"max_reject_rate": "x"})
