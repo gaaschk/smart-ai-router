@@ -117,7 +117,9 @@ def test_cached_tokens_round_trip():
 
     store = SqliteStore(":memory:")
     store.record_usage(
-        UsageRecord(user="demo", routed_model="m", prompt_tokens=1000, cached_tokens=800)
+        UsageRecord(
+            user="demo", routed_model="m", prompt_tokens=1000, cached_tokens=800
+        )
     )
     (usage,) = store.recent_usage("demo", "")
     assert usage.cached_tokens == 800

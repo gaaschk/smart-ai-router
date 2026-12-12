@@ -799,9 +799,7 @@ def _select(
         bias = _cost_quality_bias()
         if weighted:
             roomy.sort(
-                key=lambda s: _weighted_score(
-                    s, requirements, performance or {}, bias
-                )
+                key=lambda s: _weighted_score(s, requirements, performance or {}, bias)
             )
         elif bias <= 0:
             # Preserve upstream reject-aware ordering when active.

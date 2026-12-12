@@ -43,7 +43,9 @@ from smart_ai_router.taxonomy import normalize_profile  # noqa: E402
 def open_read_only(path: str) -> SqliteStore:
     """A SqliteStore over a read-only connection, skipping __init__'s migrations."""
     resolved = Path(path).expanduser().resolve()
-    conn = sqlite3.connect(f"file:{resolved}?mode=ro", uri=True, check_same_thread=False)
+    conn = sqlite3.connect(
+        f"file:{resolved}?mode=ro", uri=True, check_same_thread=False
+    )
     conn.row_factory = sqlite3.Row
     store = SqliteStore.__new__(SqliteStore)
     store._path = resolved
