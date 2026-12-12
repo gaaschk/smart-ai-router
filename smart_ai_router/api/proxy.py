@@ -69,7 +69,12 @@ from smart_ai_router.proxy_headers import build_routing_headers
 from smart_ai_router.proxy_headers import header_safe as _header_safe
 from smart_ai_router.router import explicit_only_patterns, is_explicit_only
 from smart_ai_router.scope import ModelScope, parse_scope
-from smart_ai_router.taxonomy import DomainNeed, PromptProfile
+from smart_ai_router.taxonomy import (
+    DomainNeed,
+    PromptProfile,
+    clamp_bump,
+    max_bump_setting,
+)
 from smart_ai_router.tools import tool_schemas as _tool_schemas
 
 proxy_router = APIRouter()
@@ -825,6 +830,91 @@ def _request_scope(request: Request) -> ModelScope | None:
     return scope if scope.is_restricted else None
 
 
+def _bump_shadow_cap() -> float | None:
+    """The candidate max_requirement_bump to shadow-test, or None when off."""
+    raw = _settings.get_str("shadow_max_requirement_bump").strip()
+    if not raw:
+        return None
+    try:
+        return clamp_bump(float(raw))
+    except ValueError:
+        return None
+
+
+def _peak_bar(profile: PromptProfile, cap: float) -> float:
+    return round(max(profile.requirements(max_bump=cap).values(), default=0.0), 4)
+
+
+def _trace_bump_shadow(request: Request, cr, **kw) -> None:
+    """Log what a candidate requirement-bump cap would have picked. Never raises.
+
+    Same contract as routing_shadow: selection only, no second provider call, no
+    prompt text, and the live decision is never touched. Prices are list $/1M so
+    the summary script can estimate what the candidate would have cost.
+    """
+    try:
+        fields = _bump_shadow_fields(cr, **kw)
+    except Exception:  # noqa: BLE001 - diagnostics must never affect the response
+        fields = {"mode": kw.get("mode"), "outcome": "comparison_failed"}
+    if fields is not None:
+        trace_event(request, "bump_cap_shadow", **fields)
+
+
+def _bump_shadow_fields(
+    cr,
+    *,
+    decision,
+    profile: PromptProfile,
+    candidate_cap: float,
+    pick,
+    mode: str,
+    est_tokens: int,
+) -> dict | None:
+    """The bump_cap_shadow event fields, or None when the candidate is the live cap."""
+    live_cap = max_bump_setting()
+    if abs(candidate_cap - live_cap) < 1e-9:
+        return None
+    started = time.monotonic()
+    try:
+        candidate = pick()
+        outcome = "compared"
+    except RuntimeError:
+        candidate, outcome = None, "no_candidate"
+    fields = {
+        "mode": mode,
+        "outcome": outcome,
+        "live_cap": live_cap,
+        "candidate_cap": candidate_cap,
+        "live_bar": _peak_bar(profile, live_cap),
+        "candidate_bar": _peak_bar(profile, candidate_cap),
+        "actual_model": decision.model,
+        "actual_qualified": decision.qualified,
+        "explored": decision.explored,
+        "candidate_model": candidate.model if candidate else None,
+        "candidate_qualified": candidate.qualified if candidate else None,
+        "changed": bool(candidate) and candidate.model != decision.model,
+        "est_tokens": est_tokens,
+    }
+    if fields["changed"]:
+        try:
+            specs = {
+                s.value: s
+                for s in cr.all_models()
+                if s.value in (decision.model, candidate.model)
+            }
+            for key, model in (
+                ("actual", decision.model),
+                ("candidate", candidate.model),
+            ):
+                spec = specs.get(model)
+                fields[f"{key}_input_per_m"] = spec.cost_input if spec else None
+                fields[f"{key}_output_per_m"] = spec.cost_output if spec else None
+        except Exception:  # noqa: BLE001 - prices are a convenience
+            pass
+    fields["comparison_ms"] = round((time.monotonic() - started) * 1000)
+    return fields
+
+
 def _cached_tokens(usage: dict | None) -> int:
     """Prompt tokens the provider served from its cache, 0 if it didn't say.
 
@@ -965,9 +1055,7 @@ def _log_usage(
     except Exception:  # noqa: BLE001 — pricing lookup must not break logging
         cost_usd = 0.0
     if cached_tokens:
-        # The only visible proof that caching is working, since the count itself
-        # isn't persisted (that would be a column and a migration; the corrected
-        # cost is what the Usage page actually sums).
+        # Also persisted as usage_log.cached_tokens; this line is the live view.
         print(
             f"[proxy] cache hit: {cached_tokens} of {prompt_tokens} prompt "
             f"tokens read at 10% on {routed_model}",
@@ -1003,6 +1091,7 @@ def _log_usage(
                 classifier=classifier,
                 latency_ms=int((time.monotonic() - started) * 1000) if started else 0,
                 provider_attempt_ms=provider_attempt_ms if 200 <= status < 300 else 0,
+                cached_tokens=cached_tokens,
                 tools_offered=tools_offered,
                 tool_stalled=tools_offered
                 and not tool_calls
@@ -1609,9 +1698,15 @@ async def chat_completions(request: Request):
         apply_circuits: bool = True,
         routing_profile: PromptProfile = profile,
         explore: bool = False,
+        max_bump: float | None = None,
     ):
         blocked = circuit_exclusions() if apply_circuits else set()
-        kw = {**route_kw, "exclude": (exclude | blocked) or None, "explore": explore}
+        kw = {
+            **route_kw,
+            "exclude": (exclude | blocked) or None,
+            "explore": explore,
+            "max_bump": max_bump,
+        }
         return (
             cr.select(routing_profile, **kw)
             if candidates is None
@@ -1625,15 +1720,19 @@ async def chat_completions(request: Request):
         window_s=_settings.get_int("failure_cooldown_minutes") * 60, min_failures=2
     )
 
-    def _pick_available(routing_profile: PromptProfile, *, explore: bool = False):
+    def _pick_available(
+        routing_profile: PromptProfile,
+        *,
+        explore: bool = False,
+        max_bump: float | None = None,
+    ):
+        kw = dict(routing_profile=routing_profile, explore=explore, max_bump=max_bump)
         try:
-            return _pick(
-                cooling, routing_profile=routing_profile, explore=explore
-            ), cooling
+            return _pick(cooling, **kw), cooling
         except RuntimeError:
             if not cooling:
                 raise
-            return _pick(set(), routing_profile=routing_profile, explore=explore), set()
+            return _pick(set(), **kw), set()
 
     # Now and then try a cheaper, unproven model near the bar so it can earn a
     # record. Never on high stakes, a pinned vendor or named model, the canary's
@@ -1723,6 +1822,19 @@ async def chat_completions(request: Request):
             keyword_model=comparison.model if comparison else None,
             keyword_qualified=comparison.qualified if comparison else None,
             comparison_ms=round((time.monotonic() - started) * 1000),
+        )
+
+    bump_shadow = _bump_shadow_cap()
+    if bump_shadow is not None and not canary_used:
+        _trace_bump_shadow(
+            request,
+            cr,
+            decision=decision,
+            profile=profile,
+            candidate_cap=bump_shadow,
+            pick=lambda: _pick_available(profile, max_bump=bump_shadow)[0],
+            mode=shadow_kind,
+            est_tokens=est_tokens,
         )
 
     if shadow:

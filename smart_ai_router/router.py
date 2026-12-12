@@ -235,13 +235,34 @@ def _rank_by_bias(
     return sorted(pool, key=score)
 
 
+# Weighted-mode split between price and headroom at cost_quality_bias 0. Speed
+# keeps its own fixed weight; see _weighted_score.
+_WEIGHTED_COST = 0.60
+_WEIGHTED_QUALITY = 0.30
+
+
+def _weighted_weights(bias: float) -> tuple[float, float]:
+    """(cost weight, quality weight) for weighted mode at this bias, 0.0-1.0.
+
+    Bias 0 is the split weighted mode always used, so a deployment that never
+    touched the setting routes exactly as before. Raising it moves weight from
+    price to headroom until, at 1.0, price no longer counts. Before this the
+    setting did nothing at all in weighted mode: the ranking branch below never
+    read it, while the Settings page still offered it.
+    """
+    bias = max(0.0, min(1.0, bias))
+    return (_WEIGHTED_COST * (1.0 - bias), _WEIGHTED_QUALITY + _WEIGHTED_COST * bias)
+
+
 def _weighted_score(
     spec: ModelSpec,
     requirements: dict[str, float],
     performance: dict[str, PerformanceSummary],
+    bias: float = 0.0,
 ) -> tuple[float, str]:
     # Fixed scales make comparisons stable when an unrelated model enters the
     # pool. No maximum price; the higher-cost candidate has to earn its place.
+    cost_w, quality_w = _weighted_weights(bias)
     cost = math.log1p(_price(spec)) / math.log(11.0)
     quality = _margin(spec, requirements) / 0.20
     stats = performance.get(spec.value)
@@ -255,7 +276,7 @@ def _weighted_score(
             penalty += 0.5 * max(
                 -1.0, min(1.0, math.log2(stats.p95_latency_ms / 30000))
             )
-    return (0.60 * cost - 0.30 * quality + 0.10 * penalty, spec.value)
+    return (cost_w * cost - quality_w * quality + 0.10 * penalty, spec.value)
 
 
 def _margin(spec: ModelSpec, requirements: dict[str, float]) -> float:
@@ -395,6 +416,7 @@ def select(
     agent_mode: bool = False,
     rejects: dict[str, tuple[int, int]] | None = None,
     explore: bool = False,
+    max_bump: float | None = None,
 ) -> RouteDecision:
     """Pick the cheapest model qualified on every field the prompt demands.
 
@@ -416,6 +438,8 @@ def select(
         agent_mode:   If True, also exclude models in SMART_ROUTER_AGENT_DENYLIST
                       (models that pass needs_tools but can't reliably drive the
                       streamed multi-step tool loop).
+        max_bump:     Requirement-bump cap to route with instead of the
+                      max_requirement_bump setting (the shadow comparison).
 
     Raises RuntimeError only when the matrix has no eligible model at all.
     """
@@ -425,7 +449,7 @@ def select(
         if _settings.get_bool("weighted_model_routing")
         and hasattr(store, "performance_summaries")
         else None,
-        requirements=profile.requirements(),
+        requirements=profile.requirements(max_bump=max_bump),
         described_as=profile.describe(),
         needs_tools=needs_tools,
         needs_agentic=_needs_agentic(profile, needs_tools, agent_mode),
@@ -458,6 +482,7 @@ def select_from(
     rejects: dict[str, tuple[int, int]] | None = None,
     explore: bool = False,
     performance: dict[str, PerformanceSummary] | None = None,
+    max_bump: float | None = None,
 ) -> RouteDecision:
     """select() against an explicit candidate list instead of a store.
 
@@ -468,7 +493,7 @@ def select_from(
     """
     return _select(
         models,
-        requirements=profile.requirements(),
+        requirements=profile.requirements(max_bump=max_bump),
         described_as=profile.describe(),
         needs_tools=needs_tools,
         needs_agentic=_needs_agentic(profile, needs_tools, agent_mode),
@@ -778,7 +803,7 @@ def _select(
         bias = _cost_quality_bias()
         if weighted:
             roomy.sort(
-                key=lambda s: _weighted_score(s, requirements, performance or {})
+                key=lambda s: _weighted_score(s, requirements, performance or {}, bias)
             )
         elif bias <= 0:
             # Preserve upstream reject-aware ordering when active.
@@ -810,7 +835,9 @@ def _select(
             return _decision(
                 min(
                     nearby,
-                    key=lambda s: _weighted_score(s, requirements, performance or {}),
+                    key=lambda s: _weighted_score(
+                        s, requirements, performance or {}, _cost_quality_bias()
+                    ),
                 ),
                 False,
                 0,

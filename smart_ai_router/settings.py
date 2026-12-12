@@ -104,6 +104,30 @@ def _reject_outside_percent(value: str) -> None:
         raise ValueError(f"expects 0-100 ({exc})") from None
 
 
+# Mirrors taxonomy.MAX_BUMP_LIMIT; kept here so settings stays dependency-free.
+_MAX_BUMP_LIMIT = 0.12
+
+
+def _expect_bump_cap(value: str) -> None:
+    """Refuse a requirement-bump cap outside 0 to 0.12.
+
+    The router clamps rather than trusting it, but a typed 0.8 is almost always
+    a percentage typed as a fraction, and a silent clamp would hide that.
+    """
+    try:
+        cap = float(value)
+    except ValueError:
+        raise ValueError("expects a number such as 0.06") from None
+    if not 0 <= cap <= _MAX_BUMP_LIMIT:
+        raise ValueError(f"expects 0 to {_MAX_BUMP_LIMIT}, such as 0.06")
+
+
+def _expect_optional_bump_cap(value: str) -> None:
+    """Empty turns the shadow comparison off; anything else is a bump cap."""
+    if value.strip():
+        _expect_bump_cap(value)
+
+
 def _expect_owner_slash_name(value: str) -> None:
     """Refuse anything that isn't `owner/name`.
 
@@ -1065,8 +1089,39 @@ SPECS: tuple[SettingSpec, ...] = (
         "1M tokens while headroom spans 0.00 to 0.30. Try 30-40 if local models "
         "are winning too much. Note this buys measured *capability*, not speed — "
         "nothing in the catalog measures tokens/sec — but the practical effect is "
-        "to move work off your own hardware and onto hosted models.",
+        "to move work off your own hardware and onto hosted models. With "
+        "weighted model routing on, 0 keeps that mode's own price/headroom "
+        "split, and higher values shift weight from price to headroom.",
         validate=_reject_outside_percent,
+    ),
+    SettingSpec(
+        key="max_requirement_bump",
+        env="SMART_ROUTER_MAX_REQUIREMENT_BUMP",
+        type="float",
+        default=0.08,
+        label="Max requirement bump",
+        group="Routing",
+        help="Most that stakes, precision and breadth together can add to a "
+        "prompt's bar. At 0.08 (the default) specialist work with every bump "
+        "lands exactly on the frontier bar (0.93), so it can only go to Opus-class "
+        "models. 0.06 tops specialist work out at 0.91, just under Sonnet-5. "
+        "Explicit frontier prompts are not affected. Try a value in shadow first "
+        "(next setting).",
+        validate=_expect_bump_cap,
+    ),
+    SettingSpec(
+        key="shadow_max_requirement_bump",
+        env="SMART_ROUTER_SHADOW_MAX_REQUIREMENT_BUMP",
+        type="str",
+        default="",
+        label="Shadow-test a max requirement bump",
+        group="Routing",
+        help="A candidate value for Max requirement bump, such as 0.06. Each "
+        "request also picks a model with this cap and logs both picks as a "
+        "bump_cap_shadow trace event, without changing live routing or calling "
+        "a second model. Empty (the default) is off. Summarize with "
+        "scripts/summarize_bump_shadow.py.",
+        validate=_expect_optional_bump_cap,
     ),
     SettingSpec(
         key="orchestrator_canary_model",

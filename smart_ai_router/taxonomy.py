@@ -166,11 +166,23 @@ _MULTI_DOMAIN_BUMP = 0.04
 
 # Ceiling on the *sum* of all bumps. Without it, a high-stakes precise prompt at
 # specialist depth would demand ~0.97 and escalate to the priciest tier — which
-# would quietly undo the router's whole reason to exist. With the cap, the ladder
-# is: specialist + every bump == frontier (opus class), frontier + every bump ==
-# above any model's score, which deliberately triggers route()'s
+# would quietly undo the router's whole reason to exist. With the default cap the
+# ladder is: specialist + every bump == frontier (opus class), frontier + every
+# bump == above any model's score, which deliberately triggers route()'s
 # best-available-model escalation path.
+#
+# This is the default for the `max_requirement_bump` setting (see max_bump()).
+# A replay of 30 days of live traffic found that at 0.08 most of the spend was
+# specialist work lifted onto the frontier bar by bumps alone — long agentic
+# coding sessions sent to Opus — and that 0.06 (specialist tops out at 0.91,
+# just under Sonnet-5) cut the estimate by about a third with no request left
+# under-qualified. It stays 0.08 by default so deploying changes nothing; the
+# `shadow_max_requirement_bump` setting traces what a lower cap would pick first.
 _MAX_BUMP = 0.08
+
+# Upper end of what the setting accepts. Past this a specialist prompt would
+# outrank an explicit frontier one, so the setting is refused rather than obeyed.
+MAX_BUMP_LIMIT = 0.12
 
 # No requirement may exceed this; above it, nothing would ever qualify and the
 # escalation path would fire on prompts that a top model handles fine.
@@ -213,6 +225,32 @@ _LEGACY_COMPLEXITY: tuple[tuple[float, str], ...] = (
 _LEGACY_COMPLEXITY_TOP = "expert"
 
 
+def clamp_bump(value: float) -> float:
+    """A bump cap kept inside 0..MAX_BUMP_LIMIT; anything unusable is the default."""
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return _MAX_BUMP
+    if value != value:  # NaN
+        return _MAX_BUMP
+    return max(0.0, min(MAX_BUMP_LIMIT, value))
+
+
+def max_bump_setting() -> float:
+    """The live `max_requirement_bump` setting, or the built-in default.
+
+    Imported lazily: settings sits above the store, and this module has to stay
+    importable on its own (the classifier and the profile cache use it with no
+    settings bound).
+    """
+    try:
+        from smart_ai_router import settings as _settings
+
+        return clamp_bump(_settings.get("max_requirement_bump"))
+    except Exception:  # noqa: BLE001 - a settings failure must not break routing
+        return _MAX_BUMP
+
+
 @dataclass(frozen=True)
 class DomainNeed:
     """One field the prompt reaches into, and how deep it goes."""
@@ -241,27 +279,35 @@ class PromptProfile:
 
     # ── Derived requirements ──────────────────────────────────────────────────
 
-    def bump(self) -> float:
-        """Total addition to every field's bar, from demands + stakes + breadth."""
+    def bump(self, max_bump: float | None = None) -> float:
+        """Total addition to every field's bar, from demands + stakes + breadth.
+
+        Capped at `max_bump`, or at the `max_requirement_bump` setting when None.
+        """
+        cap = max_bump_setting() if max_bump is None else clamp_bump(max_bump)
         total = sum(DEMANDS[d][0] for d in self.demands if d in DEMANDS)
         total += STAKES.get(self.stakes, 0.0)
         if self.deep_field_count() >= 2:
             total += _MULTI_DOMAIN_BUMP
-        return min(total, _MAX_BUMP)
+        return min(total, cap)
 
     def deep_field_count(self) -> int:
         """How many named fields sit at specialist depth or deeper."""
         floor = DEPTH_RANK["specialist"]
         return sum(1 for d in self.domains if DEPTH_RANK.get(d.depth, 0) >= floor)
 
-    def requirements(self) -> dict[str, float]:
+    def requirements(self, *, max_bump: float | None = None) -> dict[str, float]:
         """field → minimum model score. A model must clear *every* entry.
 
         This is the whole point of the profile: the nuclear-regulation prompt
         yields {law_regulatory: 0.97, natural_science: 0.93, ...} and a model
         that is brilliant at code but shallow on law fails on the law key.
+
+        `max_bump` overrides the `max_requirement_bump` setting, so the shadow
+        comparison and the savings replay can price a candidate cap against the
+        same request without changing live routing.
         """
-        bump = self.bump()
+        bump = self.bump(max_bump)
         out: dict[str, float] = {}
         for need in self.domains:
             base = DEPTHS.get(need.depth, DEPTHS["practitioner"])

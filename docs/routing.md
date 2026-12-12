@@ -21,6 +21,11 @@ Each prompt is described as:
 
 Two or more fields at specialist depth or deeper adds a further +0.04, because holding two specialist frames at once is where generalists start producing plausible nonsense. The sum of all bumps is capped at +0.08, and no requirement exceeds 0.97 — without those caps an ordinary high-stakes prompt would demand the priciest tier and undo the router's reason to exist.
 
+The +0.08 cap is the `max_requirement_bump` setting (**Settings → Routing**, 0 to 0.12). At 0.08, specialist + every bump lands exactly on the frontier bar (0.93), so bumped specialist work can only go to Opus-class models; a 30-day replay of live traffic found that was most of the spend. At 0.06, specialist work tops out at 0.91, just under Sonnet-5, while explicit `frontier` prompts still reach Opus (the refine pass can assign `frontier` to exactly these prompts). To judge a lower cap before it takes traffic:
+
+- **Against history:** `python3 -m scripts.replay_routing_savings --days 30 --bump 0.06` replays the usage log read-only and prices the moved requests.
+- **Against live traffic:** set `shadow_max_requirement_bump` to the candidate. Every request then logs a `bump_cap_shadow` trace event with both picks and no second model call; `python3 scripts/summarize_bump_shadow.py logs/server.err` summarizes them. See [the API notes](api.md#requirement-bump-shadow).
+
 ## Two-speed classification
 
 The local classifier (a small Ollama model) profiles every prompt. When it reports **high stakes**, **two or more specialist-depth fields**, or **frontier depth** — the judgments a small local model gets wrong expensively — a second pass on a stronger model refines the profile before routing. That call fires only on prompts already headed for a costly model, and lowering the bar is as valid a correction as raising it. Which model runs that second pass is itself a routing decision (see [The router's own calls](#the-routers-own-calls)); set `SMART_ROUTER_CLASSIFIER_REFINE_MODEL` (or the **Classifier** group in Settings) to empty to disable it. If no LLM classifier is reachable, a keyword profiler runs instead. Both passes are billed and both appear on the Usage page as router overhead, so how often the second pass fires — and what it costs — is something you can look up rather than estimate.

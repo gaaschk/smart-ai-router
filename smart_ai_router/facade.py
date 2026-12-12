@@ -87,6 +87,7 @@ class CapabilityRouter:
         agent_mode: bool = False,
         rejects: dict[str, tuple[int, int]] | None = None,
         explore: bool = False,
+        max_bump: float | None = None,
     ) -> RouteDecision:
         """Route on a full prompt profile, returning the decision *and why*.
 
@@ -107,6 +108,7 @@ class CapabilityRouter:
             agent_mode=agent_mode,
             rejects=rejects,
             explore=explore,
+            max_bump=max_bump,
         )
 
     def select_from(
@@ -124,6 +126,7 @@ class CapabilityRouter:
         allow_explicit_only: bool = False,
         rejects: dict[str, tuple[int, int]] | None = None,
         explore: bool = False,
+        max_bump: float | None = None,
     ) -> RouteDecision:
         """select() over an explicit candidate pool instead of the whole store.
 
@@ -147,6 +150,7 @@ class CapabilityRouter:
             allow_explicit_only=allow_explicit_only,
             rejects=rejects,
             explore=explore,
+            max_bump=max_bump,
             performance=(
                 self._store.performance_summaries()
                 if _settings.get_bool("weighted_model_routing")

@@ -337,6 +337,11 @@ class UsageRecord:
     # number, and only one of them is worth routing around.
     latency_ms: int = 0
     provider_attempt_ms: int = 0  # only complete, successful provider attempts
+    # Prompt tokens the provider served from its prompt cache (billed at ~10%).
+    # Persisted so cache hit rates can be measured per model and per session
+    # rather than only printed to stderr; 0 for rows written before the column
+    # and for providers that don't report it.
+    cached_tokens: int = 0
     # Whether this call offered the model tools, and whether it stalled on them —
     # returned neither a tool call nor a substantive reply. Together they are the
     # sample that feeds ModelSpec.observed_tool_health; a call with no tools tells
