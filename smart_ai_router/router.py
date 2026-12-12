@@ -416,6 +416,7 @@ def select(
     agent_mode: bool = False,
     rejects: dict[str, tuple[int, int]] | None = None,
     explore: bool = False,
+    max_bump: float | None = None,
 ) -> RouteDecision:
     """Pick the cheapest model qualified on every field the prompt demands.
 
@@ -437,6 +438,8 @@ def select(
         agent_mode:   If True, also exclude models in SMART_ROUTER_AGENT_DENYLIST
                       (models that pass needs_tools but can't reliably drive the
                       streamed multi-step tool loop).
+        max_bump:     Requirement-bump cap to route with instead of the
+                      max_requirement_bump setting (the shadow comparison).
 
     Raises RuntimeError only when the matrix has no eligible model at all.
     """
@@ -446,7 +449,7 @@ def select(
         if _settings.get_bool("weighted_model_routing")
         and hasattr(store, "performance_summaries")
         else None,
-        requirements=profile.requirements(),
+        requirements=profile.requirements(max_bump=max_bump),
         described_as=profile.describe(),
         needs_tools=needs_tools,
         needs_agentic=_needs_agentic(profile, needs_tools, agent_mode),
@@ -479,6 +482,7 @@ def select_from(
     rejects: dict[str, tuple[int, int]] | None = None,
     explore: bool = False,
     performance: dict[str, PerformanceSummary] | None = None,
+    max_bump: float | None = None,
 ) -> RouteDecision:
     """select() against an explicit candidate list instead of a store.
 
@@ -489,7 +493,7 @@ def select_from(
     """
     return _select(
         models,
-        requirements=profile.requirements(),
+        requirements=profile.requirements(max_bump=max_bump),
         described_as=profile.describe(),
         needs_tools=needs_tools,
         needs_agentic=_needs_agentic(profile, needs_tools, agent_mode),

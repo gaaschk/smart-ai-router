@@ -21,7 +21,10 @@ Each prompt is described as:
 
 Two or more fields at specialist depth or deeper adds a further +0.04, because holding two specialist frames at once is where generalists start producing plausible nonsense. The sum of all bumps is capped at +0.08, and no requirement exceeds 0.97 — without those caps an ordinary high-stakes prompt would demand the priciest tier and undo the router's reason to exist.
 
-Bumps tighten a bar but never promote work a tier: a field below `frontier` depth never requires more than **0.91**, just under Sonnet-5 class. Before this ceiling, specialist + every bump landed exactly on the frontier bar (0.93), so specialist work that picked up stakes and precision went to the Opus tier, and on live traffic that was most of the spend. Work that really needs Opus still gets it: the refine pass re-reads those same prompts on a stronger model and can call the depth `frontier`, which is not capped. To price this change against your own traffic, run `python3 -m scripts.replay_routing_savings` on the host (read-only).
+The +0.08 cap is the `max_requirement_bump` setting (**Settings → Routing**, 0 to 0.12). At 0.08, specialist + every bump lands exactly on the frontier bar (0.93), so bumped specialist work can only go to Opus-class models; a 30-day replay of live traffic found that was most of the spend. At 0.06, specialist work tops out at 0.91, just under Sonnet-5, while explicit `frontier` prompts still reach Opus (the refine pass can assign `frontier` to exactly these prompts). To judge a lower cap before it takes traffic:
+
+- **Against history:** `python3 -m scripts.replay_routing_savings --days 30 --bump 0.06` replays the usage log read-only and prices the moved requests.
+- **Against live traffic:** set `shadow_max_requirement_bump` to the candidate. Every request then logs a `bump_cap_shadow` trace event with both picks and no second model call; `python3 scripts/summarize_bump_shadow.py logs/server.err` summarizes them. See [the API notes](api.md#requirement-bump-shadow).
 
 ## Two-speed classification
 

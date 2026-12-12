@@ -39,45 +39,80 @@ SONNET_OLD = _spec("openrouter/anthropic/sonnet-4.6", 3.0, 0.880)
 # ── Requirements ──────────────────────────────────────────────────────────────
 
 
-def test_bumps_no_longer_lift_specialist_work_to_the_frontier_bar():
+def test_default_cap_keeps_todays_ladder():
     reqs = _p(("software_engineering", "specialist"), **_LOADED).requirements()
+    assert reqs["software_engineering"] == approx(DEPTHS["frontier"])
+
+
+def test_lower_cap_setting_keeps_bumped_specialist_work_below_frontier(monkeypatch):
+    monkeypatch.setenv("SMART_ROUTER_MAX_REQUIREMENT_BUMP", "0.06")
+    reqs = _p(("software_engineering", "specialist"), **_LOADED).requirements()
+    assert reqs["software_engineering"] == approx(0.91)
     assert reqs["software_engineering"] < DEPTHS["frontier"]
-    assert reqs["software_engineering"] == 0.91
 
 
-def test_bumps_still_tighten_specialist_work():
+def test_bumps_still_tighten_specialist_work_under_a_lower_cap(monkeypatch):
+    monkeypatch.setenv("SMART_ROUTER_MAX_REQUIREMENT_BUMP", "0.06")
     plain = _p(("software_engineering", "specialist")).requirements()
     loaded = _p(("software_engineering", "specialist"), **_LOADED).requirements()
     assert loaded["software_engineering"] > plain["software_engineering"]
 
 
-def test_uncapped_requirements_reproduce_the_old_ladder():
+def test_explicit_cap_overrides_the_setting(monkeypatch):
+    monkeypatch.setenv("SMART_ROUTER_MAX_REQUIREMENT_BUMP", "0.06")
     profile = _p(("software_engineering", "specialist"), **_LOADED)
-    reqs = profile.requirements(cap_below_frontier=False)
+    reqs = profile.requirements(max_bump=0.08)
     assert reqs["software_engineering"] == approx(DEPTHS["frontier"])
 
 
-def test_frontier_depth_is_not_capped():
+def test_frontier_depth_still_reaches_the_ceiling_under_a_lower_cap(monkeypatch):
+    monkeypatch.setenv("SMART_ROUTER_MAX_REQUIREMENT_BUMP", "0.06")
     reqs = _p(("software_engineering", "frontier"), **_LOADED).requirements()
-    # Still bumped, up to the global 0.97 ceiling.
     assert reqs["software_engineering"] == approx(0.97)
 
 
-def test_practitioner_bumps_are_unchanged():
-    reqs = _p(("data_analysis", "practitioner"), **_LOADED).requirements()
-    assert reqs["data_analysis"] == approx(DEPTHS["practitioner"] + 0.08)
+def test_cap_is_clamped_and_bad_values_fall_back(monkeypatch):
+    from smart_ai_router.taxonomy import MAX_BUMP_LIMIT, max_bump_setting
+
+    monkeypatch.setenv("SMART_ROUTER_MAX_REQUIREMENT_BUMP", "0.5")
+    assert max_bump_setting() == MAX_BUMP_LIMIT
+    monkeypatch.setenv("SMART_ROUTER_MAX_REQUIREMENT_BUMP", "-1")
+    assert max_bump_setting() == 0.0
+    monkeypatch.setenv("SMART_ROUTER_MAX_REQUIREMENT_BUMP", "not a number")
+    assert max_bump_setting() == approx(0.08)
+
+
+def test_settings_page_refuses_a_percentage_typed_as_a_cap():
+    import pytest
+
+    from smart_ai_router import settings
+
+    with pytest.raises(ValueError):
+        settings.normalize("max_requirement_bump", "8")
+    with pytest.raises(ValueError):
+        settings.normalize("shadow_max_requirement_bump", "0.8")
+    assert settings.normalize("shadow_max_requirement_bump", "") == ""
+    assert float(settings.normalize("shadow_max_requirement_bump", "0.06")) == 0.06
 
 
 # ── Selection ─────────────────────────────────────────────────────────────────
 
 
-def test_loaded_specialist_coding_routes_to_sonnet_not_opus():
+def test_default_cap_still_sends_loaded_specialist_coding_to_opus():
+    profile = _p(("software_engineering", "specialist"), **_LOADED)
+    pick = select_from([SONNET_OLD, SONNET, OPUS], profile=profile, needs_tools=True)
+    assert pick.model == OPUS.value
+
+
+def test_cap_of_006_routes_loaded_specialist_coding_to_sonnet(monkeypatch):
+    monkeypatch.setenv("SMART_ROUTER_MAX_REQUIREMENT_BUMP", "0.06")
     profile = _p(("software_engineering", "specialist"), **_LOADED)
     pick = select_from([SONNET_OLD, SONNET, OPUS], profile=profile, needs_tools=True)
     assert pick.model == SONNET.value and pick.qualified
 
 
-def test_explicit_frontier_still_routes_to_opus():
+def test_explicit_frontier_still_routes_to_opus(monkeypatch):
+    monkeypatch.setenv("SMART_ROUTER_MAX_REQUIREMENT_BUMP", "0.06")
     profile = _p(("software_engineering", "frontier"))
     pick = select_from([SONNET_OLD, SONNET, OPUS], profile=profile, needs_tools=True)
     assert pick.model == OPUS.value and pick.qualified
@@ -185,7 +220,7 @@ def test_savings_replay_prices_the_move_without_writing(tmp_path):
     store = open_read_only(str(path))
     settings.bind_store(store)
     try:
-        result = replay(store, days=30)
+        result = replay(store, days=30, bump=0.06)
     finally:
         settings.bind_store(None)
     assert result["reproduced"] == 3 and result["not_reproduced"] == 1
@@ -196,5 +231,45 @@ def test_savings_replay_prices_the_move_without_writing(tmp_path):
     assert flip["estimated_cost"] == approx(0.66)
     assert result["estimated_saving_usd"] == approx(1.65 - 0.66)
 
+    assert result["live_cap"] == approx(0.08) and result["candidate_cap"] == 0.06
     assert main(["--db", str(path), "--json"]) == 0
     assert hashlib.sha256(path.read_bytes()).hexdigest() == digest
+
+
+# ── Shadow summary ────────────────────────────────────────────────────────────
+
+
+def test_shadow_summary_counts_moves_and_prompt_cost(tmp_path):
+    import json
+
+    from scripts.summarize_bump_shadow import main, summarize, events
+
+    def line(**fields):
+        record = {"event": "bump_cap_shadow", "live_cap": 0.08, "candidate_cap": 0.06}
+        return "[request_trace] " + json.dumps({**record, **fields})
+
+    lines = [
+        "unrelated line",
+        '[request_trace] {"event":"model_selected"}',
+        line(outcome="compared", changed=False),
+        line(
+            outcome="compared",
+            changed=True,
+            actual_model=OPUS.value,
+            candidate_model=SONNET.value,
+            actual_qualified=True,
+            candidate_qualified=True,
+            est_tokens=100_000,
+            actual_input_per_m=5.0,
+            candidate_input_per_m=2.0,
+        ),
+        line(outcome="no_candidate"),
+    ]
+    result = summarize(events(lines))
+    assert result["requests"] == 3 and result["changed"] == 1
+    assert result["newly_underqualified"] == 0 and result["no_candidate"] == 1
+    assert result["live_prompt_usd"] == approx(0.5)
+    assert result["candidate_prompt_usd"] == approx(0.2)
+    log = tmp_path / "server.err"
+    log.write_text("\n".join(lines))
+    assert main([str(log)]) == 0

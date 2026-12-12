@@ -166,25 +166,23 @@ _MULTI_DOMAIN_BUMP = 0.04
 
 # Ceiling on the *sum* of all bumps. Without it, a high-stakes precise prompt at
 # specialist depth would demand ~0.97 and escalate to the priciest tier — which
-# would quietly undo the router's whole reason to exist. Frontier + every bump ==
-# above most models' scores, which deliberately triggers route()'s
+# would quietly undo the router's whole reason to exist. With the default cap the
+# ladder is: specialist + every bump == frontier (opus class), frontier + every
+# bump == above any model's score, which deliberately triggers route()'s
 # best-available-model escalation path.
+#
+# This is the default for the `max_requirement_bump` setting (see max_bump()).
+# A replay of 30 days of live traffic found that at 0.08 most of the spend was
+# specialist work lifted onto the frontier bar by bumps alone — long agentic
+# coding sessions sent to Opus — and that 0.06 (specialist tops out at 0.91,
+# just under Sonnet-5) cut the estimate by about a third with no request left
+# under-qualified. It stays 0.08 by default so deploying changes nothing; the
+# `shadow_max_requirement_bump` setting traces what a lower cap would pick first.
 _MAX_BUMP = 0.08
 
-# Ceiling on what bumps can make a *below-frontier* field demand. Without it the
-# ladder was specialist + every bump == 0.93 == frontier, so a prompt the
-# classifier judged specialist work still landed in the Opus-only tier the moment
-# it picked up stakes and precision. On live traffic that was most of the spend:
-# the expert-tier requests whose first domain was `specialist`, almost all of them
-# long agentic coding sessions, reached Opus through bumps alone.
-#
-# 0.91 sits just under sonnet-5 (0.917 in profiler.py's spot checks) and well
-# above sonnet-4.6 (0.880), so bumped specialist work goes to the strongest
-# Sonnet-class model rather than either the Opus tier or a weaker model. Work that
-# really needs Opus still gets it: the refine pass re-reads exactly these
-# prompts (high stakes, two specialist fields) on a stronger model and can call
-# the depth `frontier`, which is not capped here.
-_NON_FRONTIER_CEILING = 0.91
+# Upper end of what the setting accepts. Past this a specialist prompt would
+# outrank an explicit frontier one, so the setting is refused rather than obeyed.
+MAX_BUMP_LIMIT = 0.12
 
 # No requirement may exceed this; above it, nothing would ever qualify and the
 # escalation path would fire on prompts that a top model handles fine.
@@ -227,6 +225,32 @@ _LEGACY_COMPLEXITY: tuple[tuple[float, str], ...] = (
 _LEGACY_COMPLEXITY_TOP = "expert"
 
 
+def clamp_bump(value: float) -> float:
+    """A bump cap kept inside 0..MAX_BUMP_LIMIT; anything unusable is the default."""
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return _MAX_BUMP
+    if value != value:  # NaN
+        return _MAX_BUMP
+    return max(0.0, min(MAX_BUMP_LIMIT, value))
+
+
+def max_bump_setting() -> float:
+    """The live `max_requirement_bump` setting, or the built-in default.
+
+    Imported lazily: settings sits above the store, and this module has to stay
+    importable on its own (the classifier and the profile cache use it with no
+    settings bound).
+    """
+    try:
+        from smart_ai_router import settings as _settings
+
+        return clamp_bump(_settings.get("max_requirement_bump"))
+    except Exception:  # noqa: BLE001 - a settings failure must not break routing
+        return _MAX_BUMP
+
+
 @dataclass(frozen=True)
 class DomainNeed:
     """One field the prompt reaches into, and how deep it goes."""
@@ -255,40 +279,39 @@ class PromptProfile:
 
     # ── Derived requirements ──────────────────────────────────────────────────
 
-    def bump(self) -> float:
-        """Total addition to every field's bar, from demands + stakes + breadth."""
+    def bump(self, max_bump: float | None = None) -> float:
+        """Total addition to every field's bar, from demands + stakes + breadth.
+
+        Capped at `max_bump`, or at the `max_requirement_bump` setting when None.
+        """
+        cap = max_bump_setting() if max_bump is None else clamp_bump(max_bump)
         total = sum(DEMANDS[d][0] for d in self.demands if d in DEMANDS)
         total += STAKES.get(self.stakes, 0.0)
         if self.deep_field_count() >= 2:
             total += _MULTI_DOMAIN_BUMP
-        return min(total, _MAX_BUMP)
+        return min(total, cap)
 
     def deep_field_count(self) -> int:
         """How many named fields sit at specialist depth or deeper."""
         floor = DEPTH_RANK["specialist"]
         return sum(1 for d in self.domains if DEPTH_RANK.get(d.depth, 0) >= floor)
 
-    def requirements(self, *, cap_below_frontier: bool = True) -> dict[str, float]:
+    def requirements(self, *, max_bump: float | None = None) -> dict[str, float]:
         """field → minimum model score. A model must clear *every* entry.
 
         This is the whole point of the profile: the nuclear-regulation prompt
         yields {law_regulatory: 0.97, natural_science: 0.93, ...} and a model
         that is brilliant at code but shallow on law fails on the law key.
 
-        `cap_below_frontier=False` reproduces the bars from before
-        _NON_FRONTIER_CEILING existed. Only the savings replay passes it, so it
-        can price the same logged traffic both ways.
+        `max_bump` overrides the `max_requirement_bump` setting, so the shadow
+        comparison and the savings replay can price a candidate cap against the
+        same request without changing live routing.
         """
-        bump = self.bump()
+        bump = self.bump(max_bump)
         out: dict[str, float] = {}
         for need in self.domains:
             base = DEPTHS.get(need.depth, DEPTHS["practitioner"])
             required = min(base + bump, _MAX_REQUIREMENT)
-            if cap_below_frontier and base < DEPTHS["frontier"]:
-                # Bumps tighten a bar; they never promote work a tier. max()
-                # keeps the depth's own bar if a future DEPTHS edit ever puts it
-                # above the ceiling.
-                required = max(base, min(required, _NON_FRONTIER_CEILING))
             # A field named twice takes its strictest requirement.
             out[need.field] = max(out.get(need.field, 0.0), required)
         return out

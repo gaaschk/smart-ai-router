@@ -1,13 +1,12 @@
-"""Price the bumped-specialist ceiling against real traffic, read-only.
+"""Price a candidate max_requirement_bump against real traffic, read-only.
 
 Replays every logged auto-routed request from the last N days through the real
-selection function twice: once with the old bars (bumps could lift specialist
-work to the frontier bar) and once with the new ones (taxonomy
-_NON_FRONTIER_CEILING). Requests whose pick moves are re-priced at the new
-model's list price with the same token counts, and the difference is the
-estimated saving.
+selection function twice: once with the deployment's live max_requirement_bump
+and once with a candidate cap (default 0.06). Requests whose pick moves are
+re-priced at the new model's list price with the same token counts, and the
+difference is the estimated saving.
 
-Only requests whose old-bar replay reproduces the model actually logged are
+Only requests whose live-cap replay reproduces the model actually logged are
 counted. Anything else (a pinned model, a key scope, a failover retry, a model
 that has since left the catalog, reject routing or exploration) is reported as
 "not reproduced" and left out, so the estimate never rests on a replay that
@@ -16,7 +15,7 @@ already disagrees with what happened.
 Nothing is written: the database is opened with SQLite's read-only URI mode,
 migrations are skipped, and no provider is called.
 
-    python3 -m scripts.replay_routing_savings --days 30
+    python3 -m scripts.replay_routing_savings --days 30 --bump 0.06
     python3 -m scripts.replay_routing_savings --db ~/.smart_ai_router.db --json
 """
 
@@ -37,7 +36,7 @@ from smart_ai_router import router as _router  # noqa: E402
 from smart_ai_router import settings  # noqa: E402
 from smart_ai_router.pricing import cost_for  # noqa: E402
 from smart_ai_router.store.sqlite_store import SqliteStore  # noqa: E402
-from smart_ai_router.taxonomy import normalize_profile  # noqa: E402
+from smart_ai_router import taxonomy as _taxonomy  # noqa: E402
 
 
 def open_read_only(path: str) -> SqliteStore:
@@ -66,7 +65,7 @@ def _billable_prompt(prompt_tokens: int, cached_tokens: int) -> int:
     return max(0, prompt_tokens - cached_tokens) + int(cached_tokens * 0.1)
 
 
-def replay(store: SqliteStore, days: int) -> dict:
+def replay(store: SqliteStore, days: int, bump: float = 0.06) -> dict:
     conn = store._conn
     cols = _columns(conn)
     cached_col = "cached_tokens" if "cached_tokens" in cols else "0"
@@ -84,6 +83,7 @@ def replay(store: SqliteStore, days: int) -> dict:
     models = store.all_models()
     by_value = {m.value: m for m in models}
     weighted = settings.get_bool("weighted_model_routing")
+    live_cap = _taxonomy.max_bump_setting()
     performance = store.performance_summaries() if weighted else None
 
     totals = defaultdict(float)
@@ -92,7 +92,7 @@ def replay(store: SqliteStore, days: int) -> dict:
         totals["requests"] += 1
         totals["logged_cost"] += row["cost_usd"] or 0.0
         try:
-            profile = normalize_profile(json.loads(row["profile_json"]))
+            profile = _taxonomy.normalize_profile(json.loads(row["profile_json"]))
         except (TypeError, ValueError):
             profile = None
         if profile is None:
@@ -109,10 +109,12 @@ def replay(store: SqliteStore, days: int) -> dict:
         try:
             before = _router._select(
                 models,
-                requirements=profile.requirements(cap_below_frontier=False),
+                requirements=profile.requirements(max_bump=live_cap),
                 **kw,
             )
-            after = _router._select(models, requirements=profile.requirements(), **kw)
+            after = _router._select(
+                models, requirements=profile.requirements(max_bump=bump), **kw
+            )
         except RuntimeError:
             totals["no_eligible"] += 1
             continue
@@ -160,6 +162,8 @@ def replay(store: SqliteStore, days: int) -> dict:
     saving = sum(f["logged_cost"] - f["estimated_cost"] for f in flips.values())
     return {
         "days": days,
+        "live_cap": live_cap,
+        "candidate_cap": bump,
         "weighted_model_routing": weighted,
         "requests": int(totals["requests"]),
         "logged_cost_usd": round(totals["logged_cost"], 2),
@@ -190,7 +194,9 @@ def _print(result: dict) -> None:
     print(
         f"Last {result['days']} days: {result['requests']} auto-routed requests, "
         f"${result['logged_cost_usd']:.2f} logged "
-        f"(weighted routing {'on' if result['weighted_model_routing'] else 'off'})."
+        f"(weighted routing {'on' if result['weighted_model_routing'] else 'off'}). "
+        f"Comparing max_requirement_bump {result['live_cap']} (live) with "
+        f"{result['candidate_cap']}."
     )
     print(
         f"Replay reproduced {result['reproduced']} of them "
@@ -215,6 +221,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--db", default="~/.smart_ai_router.db")
     parser.add_argument("--days", type=int, default=30)
+    parser.add_argument(
+        "--bump", type=float, default=0.06, help="candidate max_requirement_bump"
+    )
     parser.add_argument("--json", action="store_true", help="print JSON")
     args = parser.parse_args(argv)
     store = open_read_only(args.db)
@@ -222,7 +231,7 @@ def main(argv: list[str] | None = None) -> int:
     # bias), exactly as the live proxy would.
     settings.bind_store(store)
     try:
-        result = replay(store, args.days)
+        result = replay(store, args.days, args.bump)
     finally:
         settings.bind_store(None)
         store._conn.close()

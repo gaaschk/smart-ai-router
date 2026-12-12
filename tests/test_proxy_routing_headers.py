@@ -724,3 +724,88 @@ def test_routing_shadow_labels_selection_failure_without_forwarding(
     ]
     assert event["outcome"] == "live_selection_failed"
     assert event["request_id"] == r.headers["X-Request-ID"]
+
+
+def _install_bump_shadow_models(client, monkeypatch):
+    from smart_ai_router.taxonomy import DomainNeed, PromptProfile
+
+    for value, cost_in, score in (
+        ("openrouter/sonnet-like", 2.0, 0.917),
+        ("openrouter/opus-like", 5.0, 0.955),
+    ):
+        client.store.upsert_model(
+            ModelSpec(
+                value=value,
+                provider="openrouter",
+                cost=5,
+                ctx_k=200,
+                reliability=1.0,
+                cost_input=cost_in,
+                cost_output=cost_in * 5,
+                profile={"law_regulatory": score},
+            )
+        )
+
+    async def classify(*_args, **_kwargs):
+        return PromptProfile(
+            domains=(DomainNeed("law_regulatory", "specialist"),),
+            demands=frozenset({"factual_precision"}),
+            stakes="high",
+        ), "llm"
+
+    monkeypatch.setattr(
+        "smart_ai_router.api.proxy.classify_profile_two_speed", classify
+    )
+
+
+def test_bump_cap_shadow_traces_the_candidate_without_dispatching_it(
+    client, monkeypatch, capsys
+):
+    _install_bump_shadow_models(client, monkeypatch)
+    monkeypatch.setenv("SMART_ROUTER_SHADOW_MAX_REQUIREMENT_BUMP", "0.06")
+    sentinel = "Private bump shadow sentinel."
+    r = _chat(client, sentinel)
+    assert r.status_code == 200
+    # Live routing still uses the default cap: 0.85 + 0.08 = the frontier bar.
+    assert r.headers["X-Routed-Model"] == "openrouter/opus-like"
+    assert [b["model"] for b in client.sent] == ["opus-like"]
+    records = _shadow_events(capsys)
+    (event,) = [row for row in records if row["event"] == "bump_cap_shadow"]
+    assert event["request_id"] == r.headers["X-Request-ID"]
+    assert event["live_cap"] == 0.08 and event["candidate_cap"] == 0.06
+    assert event["live_bar"] == 0.93 and event["candidate_bar"] == 0.91
+    assert event["actual_model"] == "openrouter/opus-like"
+    assert event["candidate_model"] == "openrouter/sonnet-like"
+    assert event["changed"] and event["candidate_qualified"]
+    assert event["actual_input_per_m"] == 5.0
+    assert event["candidate_input_per_m"] == 2.0
+    assert event["est_tokens"] > 0
+    assert sentinel not in json.dumps(records)
+
+
+def test_bump_cap_shadow_is_off_by_default_and_when_it_matches_live(
+    client, monkeypatch, capsys
+):
+    _install_bump_shadow_models(client, monkeypatch)
+    assert _chat(client, "hello").status_code == 200
+    monkeypatch.setenv("SMART_ROUTER_SHADOW_MAX_REQUIREMENT_BUMP", "0.08")
+    assert _chat(client, "hello").status_code == 200
+    assert not any(row["event"] == "bump_cap_shadow" for row in _shadow_events(capsys))
+
+
+def test_bump_cap_shadow_failure_is_observational(client, monkeypatch, capsys):
+    _install_bump_shadow_models(client, monkeypatch)
+    monkeypatch.setenv("SMART_ROUTER_SHADOW_MAX_REQUIREMENT_BUMP", "0.06")
+
+    def broken(*_args, **_kwargs):
+        raise ValueError("private shadow error")
+
+    monkeypatch.setattr("smart_ai_router.api.proxy.max_bump_setting", broken)
+    r = _chat(client, "hello")
+    assert r.status_code == 200
+    assert r.headers["X-Routed-Model"] == "openrouter/opus-like"
+    (event,) = [
+        row for row in _shadow_events(capsys) if row["event"] == "bump_cap_shadow"
+    ]
+    assert event["outcome"] == "comparison_failed"
+    assert "private shadow error" not in json.dumps(event)

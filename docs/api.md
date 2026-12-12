@@ -271,6 +271,31 @@ requests rejected before selection have no comparison. The shadow candidate
 is never called, so the trace cannot prove answer quality or provider latency.
 This setting does not enable classifier bypass or change live routing.
 
+### Requirement-bump shadow
+
+Set `shadow_max_requirement_bump` in Settings (empty, so off, by default) to a
+candidate value for `max_requirement_bump`, such as `0.06`. Each Chat Completions
+and Responses request then picks a second model with that cap, using the same
+pool, scope, capability, circuit and cooldown rules, and logs a `bump_cap_shadow`
+trace event. Live routing is unchanged and the candidate is never called. Nothing
+is logged when the candidate equals the live cap, or on a request the
+orchestrator canary routed.
+
+Fields: `live_cap`, `candidate_cap`, the strictest bar under each
+(`live_bar`, `candidate_bar`), `actual_model` and `candidate_model` with whether
+each qualified, `changed`, the router's prompt-token estimate (`est_tokens`), and
+for a changed pick each model's list price per 1M input and output tokens. No
+prompt text is logged. Summarize with:
+
+```bash
+python3 scripts/summarize_bump_shadow.py logs/server.err
+```
+
+It reports how many picks would change, between which models, how many would
+newly fall below the bar (this should be 0), and a prompt-side list-price
+comparison of the changed requests. Completion tokens are unknown at routing
+time, so treat that figure as a comparison, not a bill.
+
 ### Operations routing shadow pilot
 
 Enable `operations_routing_shadow` in Settings (off by default). The router
