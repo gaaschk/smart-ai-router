@@ -965,9 +965,7 @@ def _log_usage(
     except Exception:  # noqa: BLE001 — pricing lookup must not break logging
         cost_usd = 0.0
     if cached_tokens:
-        # The only visible proof that caching is working, since the count itself
-        # isn't persisted (that would be a column and a migration; the corrected
-        # cost is what the Usage page actually sums).
+        # Also persisted as usage_log.cached_tokens; this line is the live view.
         print(
             f"[proxy] cache hit: {cached_tokens} of {prompt_tokens} prompt "
             f"tokens read at 10% on {routed_model}",
@@ -1003,6 +1001,7 @@ def _log_usage(
                 classifier=classifier,
                 latency_ms=int((time.monotonic() - started) * 1000) if started else 0,
                 provider_attempt_ms=provider_attempt_ms if 200 <= status < 300 else 0,
+                cached_tokens=cached_tokens,
                 tools_offered=tools_offered,
                 tool_stalled=tools_offered
                 and not tool_calls

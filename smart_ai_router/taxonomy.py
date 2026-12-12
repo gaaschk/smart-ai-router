@@ -166,11 +166,25 @@ _MULTI_DOMAIN_BUMP = 0.04
 
 # Ceiling on the *sum* of all bumps. Without it, a high-stakes precise prompt at
 # specialist depth would demand ~0.97 and escalate to the priciest tier — which
-# would quietly undo the router's whole reason to exist. With the cap, the ladder
-# is: specialist + every bump == frontier (opus class), frontier + every bump ==
-# above any model's score, which deliberately triggers route()'s
+# would quietly undo the router's whole reason to exist. Frontier + every bump ==
+# above most models' scores, which deliberately triggers route()'s
 # best-available-model escalation path.
 _MAX_BUMP = 0.08
+
+# Ceiling on what bumps can make a *below-frontier* field demand. Without it the
+# ladder was specialist + every bump == 0.93 == frontier, so a prompt the
+# classifier judged specialist work still landed in the Opus-only tier the moment
+# it picked up stakes and precision. On live traffic that was most of the spend:
+# the expert-tier requests whose first domain was `specialist`, almost all of them
+# long agentic coding sessions, reached Opus through bumps alone.
+#
+# 0.91 sits just under sonnet-5 (0.917 in profiler.py's spot checks) and well
+# above sonnet-4.6 (0.880), so bumped specialist work goes to the strongest
+# Sonnet-class model rather than either the Opus tier or a weaker model. Work that
+# really needs Opus still gets it: the refine pass re-reads exactly these
+# prompts (high stakes, two specialist fields) on a stronger model and can call
+# the depth `frontier`, which is not capped here.
+_NON_FRONTIER_CEILING = 0.91
 
 # No requirement may exceed this; above it, nothing would ever qualify and the
 # escalation path would fire on prompts that a top model handles fine.
@@ -254,18 +268,27 @@ class PromptProfile:
         floor = DEPTH_RANK["specialist"]
         return sum(1 for d in self.domains if DEPTH_RANK.get(d.depth, 0) >= floor)
 
-    def requirements(self) -> dict[str, float]:
+    def requirements(self, *, cap_below_frontier: bool = True) -> dict[str, float]:
         """field → minimum model score. A model must clear *every* entry.
 
         This is the whole point of the profile: the nuclear-regulation prompt
         yields {law_regulatory: 0.97, natural_science: 0.93, ...} and a model
         that is brilliant at code but shallow on law fails on the law key.
+
+        `cap_below_frontier=False` reproduces the bars from before
+        _NON_FRONTIER_CEILING existed. Only the savings replay passes it, so it
+        can price the same logged traffic both ways.
         """
         bump = self.bump()
         out: dict[str, float] = {}
         for need in self.domains:
             base = DEPTHS.get(need.depth, DEPTHS["practitioner"])
             required = min(base + bump, _MAX_REQUIREMENT)
+            if cap_below_frontier and base < DEPTHS["frontier"]:
+                # Bumps tighten a bar; they never promote work a tier. max()
+                # keeps the depth's own bar if a future DEPTHS edit ever puts it
+                # above the ceiling.
+                required = max(base, min(required, _NON_FRONTIER_CEILING))
             # A field named twice takes its strictest requirement.
             out[need.field] = max(out.get(need.field, 0.0), required)
         return out

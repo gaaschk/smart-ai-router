@@ -1065,7 +1065,9 @@ SPECS: tuple[SettingSpec, ...] = (
         "1M tokens while headroom spans 0.00 to 0.30. Try 30-40 if local models "
         "are winning too much. Note this buys measured *capability*, not speed — "
         "nothing in the catalog measures tokens/sec — but the practical effect is "
-        "to move work off your own hardware and onto hosted models.",
+        "to move work off your own hardware and onto hosted models. With "
+        "weighted model routing on, 0 keeps that mode's own price/headroom "
+        "split, and higher values shift weight from price to headroom.",
         validate=_reject_outside_percent,
     ),
     SettingSpec(

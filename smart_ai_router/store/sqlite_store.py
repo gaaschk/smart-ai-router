@@ -429,6 +429,7 @@ class SqliteStore(MatrixStore):
                 ("tools_offered", "INTEGER DEFAULT 0"),
                 ("tool_stalled", "INTEGER DEFAULT 0"),
                 ("explored", "INTEGER DEFAULT 0"),
+                ("cached_tokens", "INTEGER DEFAULT 0"),
             ):
                 try:
                     self._conn.execute(
@@ -858,8 +859,8 @@ class SqliteStore(MatrixStore):
                     prompt_tokens, completion_tokens, cost_usd, status,
                     tokens_estimated, profile_json, classifier, latency_ms,
                     tools_offered, tool_stalled, modality, requested_model, escalated,
-                    explored, provider_attempt_ms
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    explored, provider_attempt_ms, cached_tokens
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     ts,
                     usage.kind or _PROXY_KIND,
@@ -885,6 +886,7 @@ class SqliteStore(MatrixStore):
                     1 if usage.escalated else 0,
                     1 if usage.explored else 0,
                     max(0, int(usage.provider_attempt_ms or 0)),
+                    max(0, int(usage.cached_tokens or 0)),
                 ),
             )
             self._conn.commit()
@@ -2002,6 +2004,7 @@ class SqliteStore(MatrixStore):
             tools_offered=cls._bool_column(row, "tools_offered"),
             tool_stalled=cls._bool_column(row, "tool_stalled"),
             explored=cls._bool_column(row, "explored"),
+            cached_tokens=int(cls._num_column(row, "cached_tokens")),
         )
 
     @staticmethod
