@@ -965,6 +965,54 @@ def _leaks_tool_call(content: str) -> bool:
     return bool(content) and _LEAKED_CALL.search(content) is not None
 
 
+def _cost_usd(cr, routed_model: str, usage: dict | None) -> float | None:
+    """Estimated price of a call from its token block, or None if it is unknown."""
+    u = usage or {}
+    try:
+        prompt = int(u.get("prompt_tokens", 0) or 0)
+        completion = int(u.get("completion_tokens", 0) or 0)
+        if not (prompt or completion):
+            return None
+        return cr.cost_for(
+            routed_model, _billable_prompt(prompt, _cached_tokens(u)), completion
+        )
+    except Exception:  # noqa: BLE001 - pricing lookup must not break a reply
+        return None
+
+
+class _CostStamper:
+    """Adds `cost_usd` to the usage block of an SSE byte stream.
+
+    Only whole lines are passed on, since a usage line can arrive in pieces; every
+    other line goes out byte for byte.
+    """
+
+    def __init__(self, cr, routed_model: str) -> None:
+        self._cr, self._model, self._buf = cr, routed_model, b""
+
+    def feed(self, chunk: bytes) -> bytes:
+        *lines, self._buf = (self._buf + chunk).split(b"\n")
+        return b"".join(self._stamp(line) + b"\n" for line in lines)
+
+    def flush(self) -> bytes:
+        rest, self._buf = self._buf, b""
+        return rest
+
+    def _stamp(self, line: bytes) -> bytes:
+        if not line.startswith(b"data:") or b'"usage"' not in line:
+            return line
+        try:
+            obj = json.loads(line[5:])
+            cost = _cost_usd(self._cr, self._model, obj["usage"])
+            if cost is None:
+                return line
+            obj["usage"]["cost_usd"] = cost
+        except (ValueError, KeyError, TypeError):
+            return line
+        end = b"\r" if line.endswith(b"\r") else b""
+        return b"data: " + json.dumps(obj).encode() + end
+
+
 def _log_usage(
     cr,
     request: Request,
@@ -1041,19 +1089,7 @@ def _log_usage(
     prompt_tokens = int((usage or {}).get("prompt_tokens", 0) or 0)
     completion_tokens = int((usage or {}).get("completion_tokens", 0) or 0)
     cached_tokens = _cached_tokens(usage)
-    cost_usd = 0.0
-    try:
-        if prompt_tokens or completion_tokens:
-            cost_usd = (
-                cr.cost_for(
-                    routed_model,
-                    _billable_prompt(prompt_tokens, cached_tokens),
-                    completion_tokens,
-                )
-                or 0.0
-            )
-    except Exception:  # noqa: BLE001 — pricing lookup must not break logging
-        cost_usd = 0.0
+    cost_usd = _cost_usd(cr, routed_model, usage) or 0.0
     if cached_tokens:
         # Also persisted as usage_log.cached_tokens; this line is the live view.
         print(
@@ -2414,10 +2450,15 @@ async def chat_completions(request: Request):
                                 # the socket, so tokens reach the browser immediately. We
                                 # forward each chunk verbatim and feed a copy to the
                                 # scanner to recover the trailing usage block.
+                                stamper = _CostStamper(cr, routed_model)
                                 async for chunk in resp.aiter_raw():
                                     scanner.feed(chunk)
+                                    if out := stamper.feed(chunk):
+                                        sent = True
+                                        yield out
+                                if rest := stamper.flush():
                                     sent = True
-                                    yield chunk
+                                    yield rest
                                 drained = True
                                 _observe_answer()
                                 _record(resp.status_code)
@@ -2529,4 +2570,8 @@ async def chat_completions(request: Request):
                 )
         if not request.state.usage_explored:  # failed over off the explored pick
             routing_headers.pop("X-Explore", None)
+        if isinstance(data, dict) and isinstance(data.get("usage"), dict):
+            cost = _cost_usd(cr, routed_model, data["usage"])
+            if cost is not None:
+                data["usage"]["cost_usd"] = cost
         return JSONResponse(content=data, headers=routing_headers)
