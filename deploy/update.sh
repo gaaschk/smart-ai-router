@@ -13,8 +13,10 @@ put() { printf '%s\n' "$2" > "$BASE/$1.tmp" && mv -f "$BASE/$1.tmp" "$U/$1"; }
 say() { put status "$1"; }
 fail() { say "failed: $1"; exit 1; }
 
-# The image is public. An empty config of its own avoids any credential helper; it has no Docker context,
-# so the daemon is named here.
+# The image is public. A config of its own, with an entry that matches nothing, keeps docker from using a
+# credential helper; it has no Docker context, so the daemon is named here.
+mkdir -p "$BASE/docker"
+[ -f "$BASE/docker/config.json" ] || echo '{"auths":{"none.invalid":{}}}' >"$BASE/docker/config.json"
 registry() {
   DOCKER_HOST="${DOCKER_HOST:-$(docker context inspect -f '{{.Endpoints.docker.Host}}')}" \
     docker --config "$BASE/docker" "$@"
@@ -65,7 +67,15 @@ for old in sorted(os.listdir(folder))[:-3]:
 '
 }
 
+running="$(docker inspect -f '{{.Config.Image}}' "$CONTAINER" 2>/dev/null)"
+current="${running##*:}"
+older=
 if version="$(newest)"; then
+  # A newer build can be missing for a moment. Never offer what is behind the one running.
+  if [ -n "$current" ] && [ "$version" != "$current" ] &&
+    git -C "$BASE/repo" merge-base --is-ancestor "$version" "$current" 2>/dev/null; then
+    older="$version" version="$current"
+  fi
   put latest "$version"
 else
   version=
@@ -78,17 +88,19 @@ rm -f "$U/request"
 : > "$BASE/update.log"
 
 [ -n "$version" ] || fail "no image found on GitHub, see fetch.log"
-previous="$(docker inspect -f '{{.Config.Image}}' "$CONTAINER" 2>>"$BASE/update.log")"
+[ -z "$older" ] || fail "GitHub only offered $older, older than the running $current"
 registry pull -q "$(image "$version")" >>"$BASE/update.log" 2>&1 || fail "could not download the image, see update.log"
 backup >>"$BASE/update.log" 2>&1 || fail "could not back up the database, see update.log"
 rsync -a --delete "$BASE/app/" "$BASE/app.prev/" || fail "could not keep the current version"
 git -C "$BASE/repo" reset -q --hard "$version" 2>>"$BASE/update.log" || fail "could not check out $version"
 rsync -a --delete --exclude .git "$BASE/repo/" "$BASE/app/" || fail "could not copy the code"
 
+# A rollback removes this folder: the container must then stay down.
+[ -d "$U" ] || exit 0
 if start "$(image "$version")" && healthy; then
   say ok
   exit 0
 fi
 rsync -a --delete "$BASE/app.prev/" "$BASE/app/"
-[ -n "$previous" ] && start "$previous"
+[ -n "$running" ] && start "$running"
 fail "$version did not start; still on the previous version"

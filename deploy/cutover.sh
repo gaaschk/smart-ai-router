@@ -18,10 +18,13 @@ if [ "$mode" = live ]; then
   [ ! -e "$data/.cut-over" ] || die "Already cut over. Running this again would lose what was written since."
 else
   data="$BASE/trial" port=8002 project=smart-ai-router-trial
+  (cd "$HOME" && docker compose -p "$project" down) # a running trial would keep the deleted folder
   rm -rf "$data"
 fi
 
 # Downloaded first, so a failure here costs nothing. The image is public; see update.sh for the config.
+mkdir -p "$BASE/docker"
+[ -f "$BASE/docker/config.json" ] || echo '{"auths":{"none.invalid":{}}}' >"$BASE/docker/config.json"
 DOCKER_HOST="${DOCKER_HOST:-$(docker context inspect -f '{{.Endpoints.docker.Host}}')}" \
   docker --config "$BASE/docker" pull -q "$image"
 

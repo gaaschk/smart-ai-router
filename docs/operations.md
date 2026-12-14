@@ -47,4 +47,6 @@ install it. It backs up the database to `data/backups/` (last 3), starts the new
 version, and puts the previous one back if `GET /` does not answer within 60 seconds.
 `~/Services/smart-ai-router/update.log` says why.
 
+Rollback needs a working Docker: it stops the container before moving anything.
+
 The shell tool needs macOS `sandbox-exec`, so it is not offered in the container.

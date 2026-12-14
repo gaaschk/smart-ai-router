@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import sqlite3
@@ -23,6 +24,9 @@ CURL = r"""#!/usr/bin/env bash
 [ -e "$HOME/old-answers" ] && exit 0
 exit 7
 """
+PGREP = r"""#!/usr/bin/env bash
+[ -e "$HOME/updater-running" ]
+"""
 
 
 class Home:
@@ -32,7 +36,7 @@ class Home:
         (self.base / "bin").mkdir(parents=True)
         shutil.copytree(ROOT / "deploy", self.base / "app" / "deploy")
         shutil.copy(ROOT / "compose.yaml", self.base / "app")
-        for name, body in (("docker", DOCKER), ("curl", CURL)):
+        for name, body in (("docker", DOCKER), ("curl", CURL), ("pgrep", PGREP)):
             exe = self.base / "bin" / name
             exe.write_text(body)
             exe.chmod(0o755)
@@ -158,3 +162,36 @@ def test_trial_leaves_the_live_state_alone(home):
     assert (home.base / "trial" / ".smart_ai_router.db").exists()
     assert not home.db("data").exists()
     assert "-p smart-ai-router-trial" in (home.home / "docker.log").read_text()
+
+
+def test_cutover_leaves_a_registry_config_without_credential_helpers(home):
+    assert home.cutover("live") == 0
+    config = json.loads((home.base / "docker" / "config.json").read_text())
+    assert config["auths"]
+
+
+def test_rollback_works_when_the_old_home_copies_are_gone(home):
+    home.cutover("live")
+    home.write_row("data", "after-cutover")
+    shutil.rmtree(home.home / ".smart_ai_router_files")
+    home.db("home").unlink()
+    assert home.rollback() == 0
+    assert home.has_row("home", "after-cutover")
+
+
+def test_rollback_waits_for_a_running_update(home):
+    home.cutover("live")
+    (home.home / "updater-running").touch()
+    assert home.rollback() != 0
+    assert "down" not in (home.home / "docker.log").read_text()
+    assert (home.base / "data" / "update").is_dir()
+
+
+def test_trial_rerun_stops_the_old_trial_before_replacing_its_data(home):
+    (home.home / "old-answers").touch()
+    assert home.cutover("trial") == 0
+    (home.home / "docker.log").unlink()
+    assert home.cutover("trial") == 0
+    calls = (home.home / "docker.log").read_text().splitlines()
+    down = calls.index("compose -p smart-ai-router-trial down")
+    assert down < next(i for i, c in enumerate(calls) if c.endswith("--no-build"))

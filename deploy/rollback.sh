@@ -8,13 +8,16 @@ die() { echo "$1" >&2; exit 1; }
 [ -e "$data/.cut-over" ] && [ -f "$data/.smart_ai_router.db" ] ||
   die "No cut-over data in $data, so there is nothing to move back."
 
-cd "$HOME" # away from any compose file: the project is found by its containers
-docker compose -p smart-ai-router down
+! pgrep -f app/deploy/update.sh >/dev/null || die "An update is running. Try again when it has finished."
 rm -rf "$data/update" # without it the updater does nothing
+cd "$HOME"            # away from any compose file: the project is found by its containers
+docker compose -p smart-ai-router down
 
 aside="$HOME/router-before-rollback-$(date +%Y%m%d-%H%M%S)"
 mkdir "$aside"
-mv "$HOME"/.smart_ai_router* "$aside/"
+for old in "$HOME"/.smart_ai_router*; do
+  if [ -e "$old" ]; then mv "$old" "$aside/"; fi
+done
 cp -pR "$data"/.smart_ai_router* "$HOME/"
 python3 - "$HOME/.smart_ai_router.db" <<'PY'
 import sqlite3, sys

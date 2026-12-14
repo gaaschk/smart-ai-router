@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -16,12 +17,16 @@ DOCKER = r"""#!/usr/bin/env bash
 case "$1" in
   context) echo unix:///fake ;;
   inspect) echo ghcr.io/gaaschk/smart-ai-router:aaaaaaa ;;
+  pull) if [ -e "$HOME/rollback-during-pull" ]; then rm -rf "$HOME/Services/smart-ai-router/data/update"; fi ;;
   compose) echo "$ROUTER_IMAGE" >> "$HOME/applied" ;;
 esac
 """
 GIT = r"""#!/usr/bin/env bash
 [ -e "$HOME/git-fails" ] && exit 1
-case "$3" in rev-parse|log) cat "$HOME/head" ;; esac
+case "$3" in
+  rev-parse|log) cat "$HOME/head" ;;
+  merge-base) [ -e "$HOME/head-is-older" ]; exit ;;
+esac
 """
 # Answers unless the image applied last is the broken one.
 CURL = r"""#!/usr/bin/env bash
@@ -111,9 +116,41 @@ def test_github_unreachable_leaves_the_app_alone(mini):
 
 
 @pytest.mark.parametrize(
-    "line", ["SMART_ROUTER_API_KEYS=", 'SMART_ROUTER_API_KEYS=""', ""]
+    "line",
+    [
+        "SMART_ROUTER_API_KEYS=",
+        'SMART_ROUTER_API_KEYS=""',
+        "",
+        # Compose takes the last one, and fills in $names, usually with nothing.
+        "SMART_ROUTER_API_KEYS=k1\nSMART_ROUTER_API_KEYS=",
+        "SMART_ROUTER_API_KEYS=k1\nexport SMART_ROUTER_API_KEYS=",
+        "SMART_ROUTER_API_KEYS=$X",
+        "SMART_ROUTER_API_KEYS=ab$cd",
+    ],
 )
 def test_apply_refuses_to_start_without_api_keys(mini, line):
     mini.file("data/router.env").write_text(line + "\n")
     assert mini.run_apply("ghcr.io/x:bbbbbbb") != 0
+    assert mini.applied() == []
+
+
+def test_registry_config_stops_docker_looking_for_a_credential_helper(mini):
+    mini.request(latest="bbbbbbb")
+    assert mini.run_update() == 0
+    assert json.loads(mini.file("docker/config.json").read_text())["auths"]
+
+
+def test_an_older_image_is_never_installed(mini):
+    mini.request(latest="9999999")
+    (mini.home / "head-is-older").touch()
+    assert mini.run_update() != 0
+    assert mini.status().startswith("failed:")
+    assert mini.applied() == []
+    assert mini.file("data/update/latest").read_text().strip() == "aaaaaaa"
+
+
+def test_rollback_during_an_update_is_not_undone(mini):
+    mini.request(latest="bbbbbbb")
+    (mini.home / "rollback-during-pull").touch()
+    mini.run_update()
     assert mini.applied() == []
