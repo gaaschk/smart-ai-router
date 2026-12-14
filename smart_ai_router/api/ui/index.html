@@ -1605,12 +1605,12 @@
        report only into the Settings page, so a failure — or a restart it failed
        to notice — looked from here like a button that did nothing. -->
   <div id="update-banner" class="update-banner">
-    <span class="update-text">Update available: <code id="update-commits">—</code>
+    <span class="update-text">New version: <code id="update-commits">—</code>
       <span id="update-banner-status" class="update-banner-status"></span>
       <!-- Shown only when the news is bad enough to need acting on, so the fix —
            usually a command to run — isn't hidden in a tooltip. -->
       <span id="update-banner-detail" class="update-banner-detail"></span></span>
-    <button class="btn btn-sm btn-ghost" id="btn-banner-apply" onclick="doApplyUpdate()">Pull &amp; Restart</button>
+    <button class="btn btn-sm btn-ghost" id="btn-banner-apply" onclick="doApplyUpdate()">Update</button>
   </div>
 
   <!-- ── What this is ────────────────────────────────────────────────
@@ -2467,7 +2467,7 @@
           Check
         </button>
         <button class="btn btn-primary btn-sm" id="btn-apply-update" style="display:none" onclick="doApplyUpdate()">
-          Pull & Restart
+          Update
         </button>
       </div>
     </div>
@@ -4890,12 +4890,13 @@ async function doCheckUpdates() {
     const banner = document.getElementById('update-banner');
     _updateInstance = d.instance || '';
 
+    const failed = (d.state || '').startsWith('failed');
     if (d.ok && d.update_available) {
-      setUpdateStatus(`${d.behind} commit(s) behind origin/main`, 'var(--warning)',
-        `local ${d.local} → remote ${d.remote}`);
+      setUpdateStatus(`Version ${d.remote} available`, 'var(--warning)',
+        `running ${d.local}`);
       applyBtn.style.display = '';
       banner.classList.add('show');
-      document.getElementById('update-commits').textContent = `${d.behind} commits behind`;
+      document.getElementById('update-commits').textContent = d.remote;
       // The banner's own status is for what the update is doing, not for what
       // the banner already says in words next to it.
       document.getElementById('update-banner-status').textContent = '';
@@ -4904,8 +4905,9 @@ async function doCheckUpdates() {
       applyBtn.style.display = 'none';
       banner.classList.remove('show');
     } else {
-      setUpdateStatus('Could not check', 'var(--error)', d.detail || '');
+      setUpdateStatus(d.detail || 'Could not check', 'var(--text-secondary)', '');
     }
+    if (failed) setUpdateStatus('Last update failed', 'var(--error)', d.state, true);
   } catch(e) {
     setUpdateStatus('Error checking updates', 'var(--error)', String(e && e.message || e));
   } finally {
@@ -4914,7 +4916,7 @@ async function doCheckUpdates() {
 }
 
 async function doApplyUpdate() {
-  if (!confirm('Pull latest from origin/main and restart?')) return;
+  if (!confirm('Install the new version and restart?')) return;
   const buttons = ['btn-apply-update', 'btn-banner-apply']
     .map(id => document.getElementById(id)).filter(Boolean);
   buttons.forEach(b => { b.disabled = true; });
@@ -4935,71 +4937,48 @@ async function doApplyUpdate() {
     // connection here is the expected happy path: fall through and poll.
   }
 
-  // Only a reported failure is a failure. No response at all means the process
-  // went away — i.e. it restarted.
-  if (d && d.ok === false) {
-    const why = d.hint ? `${d.detail}  →  ${d.hint}` : d.detail;
+  if (!d || d.ok === false) {
     buttons.forEach(b => { b.disabled = false; });
-    // The pull itself may still have succeeded (only the restart failed), so
-    // refresh the banner rather than leaving a stale "behind" count — then
-    // re-assert the failure, because that refresh would otherwise report "up to
-    // date" and hide the fact that the *running* code is still the old build.
-    await doCheckUpdates();
-    setUpdateStatus('Update failed', 'var(--error)', why, true);
+    setUpdateStatus('Update failed', 'var(--error)', d ? d.detail : 'No answer from the router', true);
     return;
   }
 
-  setUpdateStatus('Restarting…', 'var(--text-secondary)', d && d.pulled ? `pulled ${d.pulled}` : '');
+  setUpdateStatus('Updating…', 'var(--text-secondary)', 'downloading and restarting');
   pollUntilBack(before);
 }
 
-// The id of whoever is answering right now: '' for a build too old to report one
-// (which is a real answer, and the case when updating *onto* this feature), and
-// null when we couldn't ask — a distinction pollUntilBack depends on.
+// The id of whoever is answering right now, or null when we couldn't ask.
 async function _currentInstance() {
   try {
     const r = await fetch(`${API}/updates?fetch=false`, { cache: 'no-store' });
     if (!r.ok) return null;
-    return (await r.json()).instance || '';
+    return (await r.json()).instance || null;
   } catch(_) { return null; }
 }
 
+// The host's updater does the work, so wait for what it reports: "ok" from a
+// new process means installed. A failed update restarts the old version, which
+// is also a new process, so the instance alone proves nothing.
 async function pollUntilBack(before) {
-  // Reload when a *different process* answers, which is what the instance id is
-  // for. The old test — see the app go down, then come back — could not tell a
-  // fast relaunch from no restart at all: launchd's KeepAlive routinely brings
-  // the app back inside one poll interval, every poll gets a 200, and a
-  // successful update ends up sitting under an "update available" banner. Note
-  // the commit sha is no substitute: `git rev-parse` reads the working tree, so
-  // the old process reports the new sha as soon as the pull lands.
-  //
-  // Going down is still honoured as a second signal, and is the only one when we
-  // don't know which process we started from (before === null) or when the app is
-  // a build too old to report an instance at all.
-  const knowBefore = before !== null;
-  let wentDown = false;
-  for (let i = 0; i < 60; i++) {
-    await new Promise(r => setTimeout(r, 1000));
+  const enable = () => ['btn-apply-update', 'btn-banner-apply']
+    .forEach(id => { const b = document.getElementById(id); if (b) b.disabled = false; });
+  for (let i = 0; i < 300; i++) {
+    await new Promise(r => setTimeout(r, 2000));
     let body = null;
     try {
       const r = await fetch(`${API}/updates?fetch=false`, { cache: 'no-store' });
       if (r.ok) body = await r.json();
-    } catch(_) { /* down, or still coming up */ }
-
-    if (!body) { wentDown = true; continue; }
-    if (knowBefore && body.instance && body.instance !== before) { location.reload(); return; }
-    if (wentDown && !(knowBefore && body.instance)) { location.reload(); return; }
+    } catch(_) { /* restarting */ }
+    if (!body) continue;
+    if ((body.state || '').startsWith('failed')) {
+      setUpdateStatus('Update failed', 'var(--error)', body.state, true);
+      enable();
+      return;
+    }
+    if (body.state === 'ok' && body.instance !== before) { location.reload(); return; }
   }
-  // Never saw a new process. Don't reload into a stale banner — say so, and say
-  // what it means, since the pull itself has almost certainly landed.
-  setUpdateStatus(
-    'Restart not detected — new code is on disk but the running app may still be the old build',
-    'var(--warning)',
-    'Restart the daemon by hand to pick it up.',
-    true,
-  );
-  ['btn-apply-update', 'btn-banner-apply']
-    .forEach(id => { const b = document.getElementById(id); if (b) b.disabled = false; });
+  setUpdateStatus('No result yet — see update.log on the server', 'var(--warning)', '', true);
+  enable();
 }
 
 // ── API Route ───────────────────────────────────────────────────────────────

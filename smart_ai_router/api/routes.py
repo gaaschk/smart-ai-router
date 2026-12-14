@@ -1002,7 +1002,7 @@ def recreate_api_key(key_prefix: str, request: Request):
 
 @api_router.get("/updates", response_model=UpdateStatusResponse)
 def get_update_status(request: Request, fetch: bool = True):
-    # Self-update status / apply can pull git and restart the process — admin only.
+    # Applying an update restarts the router — admin only.
     _require_admin(request)
     from smart_ai_router import updates
 
