@@ -761,6 +761,7 @@ class UpdateStatusResponse(BaseModel):
     ahead: int = 0
     update_available: bool = False
     detail: str = ""
+    state: str = Field(default="", description="what the updater last reported")
     instance: str = Field(
         default="",
         description=(
@@ -773,10 +774,9 @@ class UpdateStatusResponse(BaseModel):
 class ApplyUpdateResponse(BaseModel):
     ok: bool
     detail: str
-    # Set when finishing the update needs a human (e.g. the daemon is
-    # root-owned): a copy-pasteable command shown alongside the failure.
+    # Both unused since updates became image installs; kept so the shape holds.
     hint: str = ""
-    pulled: str = Field(default="", description="short sha the pull landed on")
+    pulled: str = Field(default="", description="unused")
     instance: str = Field(
         default="",
         description="identity of the process that pulled, i.e. the one to outlive",
