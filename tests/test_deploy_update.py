@@ -1,0 +1,119 @@
+"""deploy/update.sh and apply.sh against a pretend mini: fake docker, git and curl."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+
+DOCKER = r"""#!/usr/bin/env bash
+[ "$1" = --config ] && shift 2
+case "$1" in
+  context) echo unix:///fake ;;
+  inspect) echo ghcr.io/gaaschk/smart-ai-router:aaaaaaa ;;
+  compose) echo "$ROUTER_IMAGE" >> "$HOME/applied" ;;
+esac
+"""
+GIT = r"""#!/usr/bin/env bash
+[ -e "$HOME/git-fails" ] && exit 1
+case "$3" in rev-parse|log) cat "$HOME/head" ;; esac
+"""
+# Answers unless the image applied last is the broken one.
+CURL = r"""#!/usr/bin/env bash
+[ -e "$HOME/broken" ] && [[ "$(tail -1 "$HOME/applied")" == *:"$(cat "$HOME/broken")" ]] && exit 7
+exit 0
+"""
+
+
+class Mini:
+    def __init__(self, home: Path):
+        self.home = home
+        self.base = home / "Services" / "smart-ai-router"
+        for d in ("data/update", "repo", "bin"):
+            (self.base / d).mkdir(parents=True)
+        for d in ("repo", "app"):
+            shutil.copytree(ROOT / "deploy", self.base / d / "deploy")
+            shutil.copy(ROOT / "compose.yaml", self.base / d)
+        for name, body in (("docker", DOCKER), ("git", GIT), ("curl", CURL)):
+            exe = self.base / "bin" / name
+            exe.write_text(body)
+            exe.chmod(0o755)
+        self.file("data/router.env").write_text("SMART_ROUTER_API_KEYS=k1\n")
+
+    def file(self, name: str) -> Path:
+        return self.base / name
+
+    def request(self, latest: str, broken: str = "", git_fails: bool = False):
+        (self.home / "head").write_text(latest + "\n")
+        if broken:
+            (self.home / "broken").write_text(broken)
+        if git_fails:
+            (self.home / "git-fails").touch()
+        self.file("data/update/request").touch()
+
+    def _run(self, script: str, **env) -> int:
+        path = f"{self.base / 'bin'}:/usr/bin:/bin"
+        return subprocess.run(
+            ["bash", str(self.base / "app" / "deploy" / script)],
+            env={"HOME": str(self.home), "PATH": path, "HEALTH_TRIES": "1"} | env,
+            capture_output=True,
+        ).returncode
+
+    def run_update(self) -> int:
+        return self._run("update.sh")
+
+    def run_apply(self, image: str) -> int:
+        return self._run("apply.sh", ROUTER_IMAGE=image)
+
+    def status(self) -> str:
+        return self.file("data/update/status").read_text().strip()
+
+    def applied(self) -> list[str]:
+        log = self.home / "applied"
+        return log.read_text().split() if log.exists() else []
+
+
+@pytest.fixture
+def mini(tmp_path):
+    if os.name != "posix":
+        pytest.skip("shell scripts")
+    return Mini(tmp_path)
+
+
+def test_healthy_new_version_is_installed(mini):
+    mini.request(latest="bbbbbbb")
+    assert mini.run_update() == 0
+    assert mini.status() == "ok"
+    assert mini.applied()[-1].endswith(":bbbbbbb")
+    assert not mini.file("data/update/request").exists()
+    assert mini.file("data/update/latest").read_text().strip() == "bbbbbbb"
+
+
+def test_version_that_does_not_answer_is_replaced_by_the_previous_one(mini):
+    mini.request(latest="bbbbbbb", broken="bbbbbbb")
+    mini.file("repo/new-file").write_text("new")
+    assert mini.run_update() != 0
+    assert mini.status().startswith("failed:")
+    assert mini.applied()[-1].endswith(":aaaaaaa")
+    assert not mini.file("app/new-file").exists()
+
+
+def test_github_unreachable_leaves_the_app_alone(mini):
+    mini.request(latest="bbbbbbb", git_fails=True)
+    assert mini.run_update() != 0
+    assert mini.applied() == []
+    assert not mini.file("data/update/latest").exists()
+
+
+@pytest.mark.parametrize(
+    "line", ["SMART_ROUTER_API_KEYS=", 'SMART_ROUTER_API_KEYS=""', ""]
+)
+def test_apply_refuses_to_start_without_api_keys(mini, line):
+    mini.file("data/router.env").write_text(line + "\n")
+    assert mini.run_apply("ghcr.io/x:bbbbbbb") != 0
+    assert mini.applied() == []

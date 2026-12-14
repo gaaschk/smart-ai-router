@@ -1,0 +1,20 @@
+# The router in a container. deploy/apply.sh sets the variables.
+name: smart-ai-router
+services:
+  router:
+    image: ${ROUTER_IMAGE:?set ROUTER_IMAGE}
+    restart: unless-stopped
+    stop_grace_period: 60s
+    # Your own user, so the files it writes are yours.
+    user: "${ROUTER_UID:-501}:${ROUTER_GID:-20}"
+    environment:
+      # The data folder sits at the host's home path inside too, because the
+      # database stores full paths of uploaded files.
+      HOME: ${ROUTER_HOME:?}
+      SMART_ROUTER_UPDATE_DIR: ${ROUTER_HOME}/update
+    env_file: ["${ROUTER_DATA:?}/router.env"]
+    ports: ["0.0.0.0:${ROUTER_PORT:-8001}:8001"]
+    volumes: ["${ROUTER_DATA}:${ROUTER_HOME}"]
+    logging:
+      driver: json-file
+      options: { max-size: 20m, max-file: "5" }
