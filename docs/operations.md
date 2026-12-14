@@ -17,24 +17,34 @@ tail -f /path/to/smart-ai-router/logs/server.log
 tail -f /path/to/smart-ai-router/logs/server.err
 ```
 
-## Pull & Restart
+## Updating a source install
 
-The dashboard's **Pull & Restart** button fast-forwards to `origin/main`, reinstalls
-dependencies, and restarts the server. It finds its own launchd job by reading the
-installed plists and matching the program against this interpreter — so a job named
-anything at all is found, and `SMART_ROUTER_LABEL` is only needed for an install
-launchd knows about but no plist describes (e.g. `launchctl submit`).
+`git pull`, then restart the job as above. The dashboard's update button only works
+for the Docker install below; elsewhere it says updates are not managed.
 
-Restarting itself takes whichever of two routes the install allows:
+## Docker install (the mini)
 
-| Install | Route |
-|---|---|
-| LaunchAgent (`gui/<uid>`) | `launchctl kickstart -k` — immediate |
-| LaunchDaemon (`system`), or a kickstart that fails | exit, and let launchd's `KeepAlive` start the new code |
+```
+~/Services/smart-ai-router/
+  repo/   clone of this repository     app/   compose.yaml and deploy/ of the installed version
+  data/   the database, files, router.env (API keys) and .gbrain
+```
 
-The second route is what makes a root-owned `/Library/LaunchDaemons` install
-restartable without `sudo`. It only fires when launchd reports *this* pid as the
-job's, which is the proof that something will start a replacement — a job without
-`KeepAlive`, or a hand-started `python -m smart_ai_router`, reports `ok: false` with
-the exact command to run instead rather than exiting into an outage.
+`data/` is mounted in the container at your home path, so stored file paths stay valid.
 
+| Task | Command (on the mini) |
+|------|------------------------|
+| Set up, once | `deploy/install.sh mini`, run from your own machine |
+| Try on port 8002 with a copy of the data | `bash ~/Services/smart-ai-router/app/deploy/cutover.sh trial <version>` |
+| Move for real (old router stopped) | `bash ~/Services/smart-ai-router/app/deploy/cutover.sh live <version>` |
+| Go back to the launchd install | `bash ~/Services/smart-ai-router/app/deploy/rollback.sh` |
+| Manage keys | `docker compose -p smart-ai-router exec router smart-ai-router keys list` |
+| Logs | `docker compose -p smart-ai-router logs -f` |
+
+**Updating.** CI publishes an image for each commit to `main` that passes. Every minute
+`deploy/update.sh` notes the newest one; the dashboard's **Update** button asks it to
+install it. It backs up the database to `data/backups/` (last 3), starts the new
+version, and puts the previous one back if `GET /` does not answer within 60 seconds.
+`~/Services/smart-ai-router/update.log` says why.
+
+The shell tool needs macOS `sandbox-exec`, so it is not offered in the container.

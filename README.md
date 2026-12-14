@@ -56,7 +56,7 @@ After setup, the router is available at `http://localhost:8001`.
 | [How routing decisions work](docs/routing.md) | Prompt profiles, the two-speed classifier, caching, cost tiers |
 | [Configuration](docs/configuration.md) | Settings, the store, environment variables |
 | [Development roadmap](docs/roadmap.md) | Ordered stages, issue links and outcome gates |
-| [Service management](docs/operations.md) | The macOS LaunchAgent, Pull & Restart |
+| [Service management](docs/operations.md) | The macOS LaunchAgent, the Docker install and updating it |
 
 ## Architecture
 
@@ -105,7 +105,7 @@ claudish-smart
 | `smart_ai_router/facade.py` | `CapabilityRouter` — main facade wiring everything together |
 | `smart_ai_router/store/sqlite_store.py` | SQLite persistence for models + provider configs |
 | `smart_ai_router/setup.py` | First-run setup wizard |
-| `smart_ai_router/updates.py` | Self-update: git fetch/merge + launchd restart |
+| `smart_ai_router/updates.py` | The Update button, for the Docker install |
 | `smart_ai_router/apikeys.py` | Per-user API key minting + hashing |
 | `smart_ai_router/scope.py` | Per-user model scope (allow/deny + cost-tier ceiling) |
 | `smart_ai_router/ratelimit.py` | Per-user request/token quotas from the usage log |
