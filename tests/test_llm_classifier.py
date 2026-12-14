@@ -760,3 +760,70 @@ def test_classifier_attempt_logs_timing_without_inputs(monkeypatch, caplog):
     assert event["http_ms"] >= 0
     assert event["processing_ms"] >= 0
     assert "secret-" not in line
+
+
+def test_ollama_native_call_logs_load_and_evaluation_times(monkeypatch, caplog):
+    import logging
+
+    import smart_ai_router.llm_classifier as lc
+
+    seen: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["url"] = str(request.url)
+        seen["body"] = json.loads(request.content)
+        return httpx.Response(
+            200,
+            json={
+                "message": {
+                    "content": '{"domains":[],"demands":[],"stakes":"low",'
+                    '"followup":"new"}'
+                },
+                "load_duration": 1_760_000_000,
+                "prompt_eval_duration": 512_000_000,
+                "eval_duration": 84_400_000,
+                "prompt_eval_count": 929,
+                "eval_count": 23,
+            },
+        )
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        lc.httpx,
+        "AsyncClient",
+        lambda *a, **k: real_client(transport=httpx.MockTransport(handler)),
+    )
+    target = lc.ClassifierTarget(
+        model="m", base_url="http://localhost:11434/v1", ollama=True
+    )
+    with caplog.at_level(logging.INFO, logger="uvicorn.error"):
+        result = asyncio.run(lc.classify_profile_chain("hi", [target]))
+    assert result is not None
+    assert seen["url"] == "http://localhost:11434/api/chat"
+    assert seen["body"]["format"] == lc._RESPONSE_FORMAT["json_schema"]["schema"]
+    assert seen["body"]["options"] == {"temperature": 0, "num_predict": 256}
+    assert seen["body"]["stream"] is False
+    event = json.loads(
+        next(
+            r.message
+            for r in caplog.records
+            if r.message.startswith("[classifier_attempt] ")
+        ).split(" ", 1)[1]
+    )
+    assert (event["load_ms"], event["prompt_eval_ms"], event["eval_ms"]) == (
+        1760,
+        512,
+        84,
+    )
+    assert (event["prompt_tokens"], event["completion_tokens"]) == (929, 23)
+
+
+def test_only_the_local_classifier_uses_ollamas_native_call(monkeypatch):
+    from smart_ai_router.api import proxy
+
+    monkeypatch.setattr(proxy, "classifier_model", lambda: "local-model")
+    monkeypatch.setattr(proxy, "classifier_fallback_model", lambda: "free-model")
+    monkeypatch.setattr(proxy, "is_explicit_only", lambda m: False)
+    monkeypatch.setattr(proxy, "_openrouter_key", lambda cr: "key")
+    monkeypatch.setattr(proxy, "_ollama_base", lambda cr: "http://o/v1")
+    assert [t.ollama for t in proxy._classifier_targets(None)] == [True, False]

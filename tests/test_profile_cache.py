@@ -287,6 +287,7 @@ def client(monkeypatch):
             classifier_calls.append(body)
             payload = {
                 "choices": [{"message": {"content": _PROFILE_JSON}}],
+                "message": {"content": _PROFILE_JSON},  # Ollama's shape
                 "usage": {"prompt_tokens": 120, "completion_tokens": 30},
             }
         else:
