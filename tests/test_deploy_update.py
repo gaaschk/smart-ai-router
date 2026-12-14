@@ -17,12 +17,15 @@ DOCKER = r"""#!/usr/bin/env bash
 case "$1" in
   context) echo unix:///fake ;;
   inspect) echo ghcr.io/gaaschk/smart-ai-router:aaaaaaa ;;
-  pull) if [ -e "$HOME/rollback-during-pull" ]; then rm -rf "$HOME/Services/smart-ai-router/data/update"; fi ;;
+  pull) [ -e "$HOME/pull-hangs" ] && sleep 20; if [ -e "$HOME/rollback-during-pull" ]; then rm -rf "$HOME/Services/smart-ai-router/data/update"; fi ;;
   compose) echo "$ROUTER_IMAGE" >> "$HOME/applied" ;;
 esac
 """
 GIT = r"""#!/usr/bin/env bash
 [ -e "$HOME/git-fails" ] && exit 1
+echo "${@:3}" >> "$HOME/gitlog"
+# A child, as git fetch has: stopping git alone would leave it holding the pipe.
+[ "$3" = fetch ] && [ -e "$HOME/fetch-hangs" ] && sleep 20
 case "$3" in
   rev-parse|log) cat "$HOME/head" ;;
   merge-base) [ -e "$HOME/head-is-older" ]; exit ;;
@@ -65,7 +68,15 @@ class Mini:
         path = f"{self.base / 'bin'}:/usr/bin:/bin"
         return subprocess.run(
             ["bash", str(self.base / "app" / "deploy" / script)],
-            env={"HOME": str(self.home), "PATH": path, "HEALTH_TRIES": "1"} | env,
+            env={
+                "HOME": str(self.home),
+                "PATH": path,
+                "HEALTH_TRIES": "1",
+                "FETCH_LIMIT": "1",
+                "PULL_LIMIT": "1",
+            }
+            | env,
+            timeout=10,
             capture_output=True,
         ).returncode
 
@@ -154,3 +165,51 @@ def test_rollback_during_an_update_is_not_undone(mini):
     (mini.home / "rollback-during-pull").touch()
     mini.run_update()
     assert mini.applied() == []
+
+
+def test_a_stalled_fetch_is_given_up(mini):
+    mini.request(latest="bbbbbbb")
+    (mini.home / "fetch-hangs").touch()
+    assert mini.run_update() != 0
+    assert mini.status().startswith("failed:")
+    assert mini.applied() == []
+
+
+def test_a_stalled_download_is_given_up(mini):
+    mini.request(latest="bbbbbbb")
+    (mini.home / "pull-hangs").touch()
+    assert mini.run_update() != 0
+    assert mini.status().startswith("failed: could not download")
+    assert mini.applied() == []
+
+
+@pytest.mark.parametrize("name", ["latest", "status"])
+def test_a_link_in_the_update_folder_is_replaced_not_followed(mini, name):
+    outside = mini.home / "outside"
+    outside.mkdir()
+    mini.file(f"data/update/{name}").symlink_to(outside)
+    mini.request(latest="bbbbbbb")
+    assert mini.run_update() == 0
+    assert list(outside.iterdir()) == []
+    assert not mini.file(f"data/update/{name}").is_symlink()
+
+
+def test_a_linked_update_folder_is_ignored(mini):
+    outside = mini.home / "outside"
+    outside.mkdir()
+    (outside / "latest").write_text("mine")
+    (outside / "request").touch()
+    mini.file("data/update").rmdir()
+    mini.file("data/update").symlink_to(outside)
+    (mini.home / "head").write_text("bbbbbbb\n")
+    assert mini.run_update() == 0
+    assert mini.applied() == []
+    assert sorted(p.name for p in outside.iterdir()) == ["latest", "request"]
+    assert (outside / "latest").read_text() == "mine"
+
+
+def test_image_tag_is_seven_characters_however_long_git_abbreviates(mini):
+    mini.request(latest="b" * 40)
+    assert mini.run_update() == 0
+    assert mini.applied()[-1].endswith(":bbbbbbb")
+    assert "reset -q --hard bbbbbbb^{commit}" in (mini.home / "gitlog").read_text()
