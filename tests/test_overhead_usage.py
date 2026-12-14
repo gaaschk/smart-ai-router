@@ -55,6 +55,7 @@ def test_a_classifier_call_is_noted_with_its_model_and_tokens(monkeypatch):
             200,
             json={
                 "choices": [{"message": {"content": _PROFILE_JSON}}],
+                "message": {"content": _PROFILE_JSON},  # Ollama's shape
                 "usage": {"prompt_tokens": 120, "completion_tokens": 30},
             },
         )
@@ -305,6 +306,7 @@ def client(monkeypatch):
         if model in {"qwen-test", "luna-test"}:
             payload = {
                 "choices": [{"message": {"content": _PROFILE_JSON}}],
+                "message": {"content": _PROFILE_JSON},  # Ollama's shape
                 "usage": {"prompt_tokens": 120, "completion_tokens": 30},
             }
         else:

@@ -226,6 +226,7 @@ class ClassifierTarget:
     base_url: str
     api_key: str = ""
     label: str = "llm"  # reported via X-Classifier, e.g. "llm" or "llm-free"
+    ollama: bool = False  # call Ollama's own API, which reports its timings
 
 
 def classifier_model() -> str:
@@ -310,6 +311,7 @@ async def classify_profile_llm(
     api_key: str = "",
     system_prompt: str | None = None,
     kind: str = _overhead.CLASSIFY,
+    ollama: bool = False,
 ) -> PromptProfile | None:
     """Profile a prompt via an OpenAI-compatible LLM. None on any failure.
 
@@ -323,6 +325,8 @@ async def classify_profile_llm(
                        unused for local Ollama).
         system_prompt: Override the rubric — used by the refine pass to append
                        the triage profile it is checking.
+        ollama:        base_url is Ollama's: use /api/chat, whose reply splits
+                       the time into load, prompt and answer.
         kind:          How this call is attributed in the usage log — triage or
                        refine. Two passes at very different prices run through
                        this one function, and a single "classifier" line would
@@ -353,6 +357,15 @@ async def classify_profile_llm(
     }
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else None
     url = f"{base_url.rstrip('/')}/chat/completions"
+    if ollama:
+        url = f"{base_url.rstrip('/').removesuffix('/v1')}/api/chat"
+        payload = {
+            "model": mdl,
+            "messages": payload["messages"],
+            "stream": False,
+            "format": _RESPONSE_FORMAT["json_schema"]["schema"],
+            "options": {"temperature": 0, "num_predict": 256},
+        }
     started = time.monotonic()
     outcome = "transport_error"
     timing: dict[str, int] = {}
@@ -367,8 +380,22 @@ async def classify_profile_llm(
             return None
         outcome = "invalid_response"
         data = resp.json()
-        content = data["choices"][0]["message"]["content"]
-        usage = data.get("usage")
+        if ollama:
+            for key, source in (
+                ("load_ms", "load_duration"),
+                ("prompt_eval_ms", "prompt_eval_duration"),
+                ("eval_ms", "eval_duration"),
+            ):
+                if type(data.get(source)) is int:
+                    timing[key] = round(data[source] / 1_000_000)  # nanoseconds
+            content = data["message"]["content"]
+            usage = {
+                "prompt_tokens": data.get("prompt_eval_count"),
+                "completion_tokens": data.get("eval_count"),
+            }
+        else:
+            content = data["choices"][0]["message"]["content"]
+            usage = data.get("usage")
         if isinstance(usage, dict):
             for key in ("prompt_tokens", "completion_tokens"):
                 value = usage.get(key)
@@ -389,7 +416,6 @@ async def classify_profile_llm(
         outcome = "cancelled"
         raise
     finally:
-        # The OpenAI-compatible response doesn't expose Ollama's internal load/prefill/decode split.
         logging.getLogger("uvicorn.error").info(
             "[classifier_attempt] %s",
             json.dumps(
@@ -433,7 +459,12 @@ async def classify_profile_chain(
     """
     for t in targets:
         profile = await _profile_before(
-            deadline, prompt, base_url=t.base_url, model=t.model, api_key=t.api_key
+            deadline,
+            prompt,
+            base_url=t.base_url,
+            model=t.model,
+            api_key=t.api_key,
+            **({"ollama": True} if t.ollama else {}),
         )
         if profile is not None:
             return profile, t.label

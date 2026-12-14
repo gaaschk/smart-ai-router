@@ -624,7 +624,9 @@ def _classifier_targets(cr) -> list[ClassifierTarget]:
     local = classifier_model()
     if local and not is_explicit_only(local):
         targets.append(
-            ClassifierTarget(model=local, base_url=_ollama_base(cr), label="llm")
+            ClassifierTarget(
+                model=local, base_url=_ollama_base(cr), label="llm", ollama=True
+            )
         )
     fallback = classifier_fallback_model()
     or_key = _openrouter_key(cr)
