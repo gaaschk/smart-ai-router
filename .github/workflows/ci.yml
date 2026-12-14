@@ -133,3 +133,29 @@ jobs:
         if: always()
         run: |
           printf '%s\n' '### Quality baseline' 'Fatal Python errors are gated. Bandit produces a full report; new medium/high findings and dependency vulnerabilities block CI until existing findings are triaged; successful CI does not mean these reports are clean. See the quality artifact and docs/quality.md. Missing reports or failed audit services require investigation.' >> "$GITHUB_STEP_SUMMARY"
+
+  # What the mini's Update button installs. Built only once everything above passes.
+  image:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [test, quality]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          echo "TAG=ghcr.io/${GITHUB_REPOSITORY,,}:${GITHUB_SHA:0:7}" >> "$GITHUB_ENV"
+          docker build --build-arg VERSION="${GITHUB_SHA:0:7}" -t router .
+      - name: Start it
+        run: |
+          docker run -d --name router -u 501:20 -e HOME=/tmp -p 8001:8001 router
+          curl -sf -o /dev/null --retry 30 --retry-all-errors --retry-delay 1 http://127.0.0.1:8001/ || { docker logs router; exit 1; }
+          docker exec router gbrain --version | grep -F 0.50.5.0
+      - name: Publish
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker tag router "$TAG"
+          docker push "$TAG"

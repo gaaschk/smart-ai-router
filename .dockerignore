@@ -1,0 +1,9 @@
+.git
+.worktrees
+.superpowers
+.claude
+.venv
+*.db
+.env
+logs
+**/__pycache__
