@@ -180,6 +180,13 @@ class SqliteStore(MatrixStore):
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_model_failures_ts ON model_failures (ts)"
             )
+            failure_columns = {
+                r[1] for r in self._conn.execute("PRAGMA table_info(model_failures)")
+            }
+            if "retry_after_s" not in failure_columns:
+                self._conn.execute(
+                    "ALTER TABLE model_failures ADD COLUMN retry_after_s INTEGER DEFAULT 0"
+                )
             self._conn.execute("""
                 CREATE TABLE IF NOT EXISTS files (
                     id             TEXT PRIMARY KEY,
@@ -818,11 +825,12 @@ class SqliteStore(MatrixStore):
         detail: str,
         user: str = "",
         failed_over_to: str = "",
+        retry_after_s: int = 0,
     ) -> None:
         with self._lock:
             self._conn.execute(
                 "INSERT INTO model_failures (ts, model, status, detail, user, "
-                "failed_over_to) VALUES (?,?,?,?,?,?)",
+                "failed_over_to, retry_after_s) VALUES (?,?,?,?,?,?,?)",
                 (
                     _utcnow_iso(),
                     model,
@@ -830,6 +838,7 @@ class SqliteStore(MatrixStore):
                     detail[:2000],
                     user,
                     failed_over_to,
+                    max(0, int(retry_after_s or 0)),
                 ),
             )
             self._conn.commit()
@@ -837,8 +846,8 @@ class SqliteStore(MatrixStore):
     def recent_model_failures(self, since_ts: str, limit: int = 200) -> list[dict]:
         with self._lock:
             rows = self._conn.execute(
-                "SELECT ts, model, status, detail, user, failed_over_to "
-                "FROM model_failures WHERE ts>=? ORDER BY ts DESC LIMIT ?",
+                "SELECT ts, model, status, detail, user, failed_over_to, "
+                "retry_after_s FROM model_failures WHERE ts>=? ORDER BY ts DESC LIMIT ?",
                 (since_ts, limit),
             ).fetchall()
         return [dict(r) for r in rows]

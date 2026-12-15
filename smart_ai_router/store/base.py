@@ -123,6 +123,7 @@ class MatrixStore(ABC):
         detail: str,
         user: str = "",
         failed_over_to: str = "",
+        retry_after_s: int = 0,
     ) -> None:
         """Remember that a dispatch to `model` failed, and why. Optional: a store
         that keeps nothing simply never cools a model down."""

@@ -307,3 +307,55 @@ def test_agent_failover_off_records_original_error(monkeypatch):
     assert b"provider 403" in r.content
     assert c.sent == ["cheap-coder"]
     assert _failures(c)[0]["failed_over_to"] == ""
+
+
+def test_out_of_credit_sits_out_after_one_failure(monkeypatch):
+    c = _client(monkeypatch)
+
+    async def fake_post(self, url, **kw):
+        req = httpx.Request("POST", url)
+        c.sent.append(kw["json"]["model"])
+        if "cheap" in kw["json"]["model"]:
+            return httpx.Response(402, text="Insufficient credits", request=req)
+        return httpx.Response(200, json=_OK, request=req)
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+    assert _chat(c, stream=False).status_code == 200
+    c.sent.clear()
+    assert _chat(c, stream=False).status_code == 200
+    assert c.sent == ["dear-coder"]
+
+
+def test_retry_after_is_recorded_with_the_failure(monkeypatch):
+    c = _client(monkeypatch)
+
+    async def fake_post(self, url, **kw):
+        req = httpx.Request("POST", url)
+        if "cheap" in kw["json"]["model"]:
+            return httpx.Response(
+                429, text="slow down", headers={"Retry-After": "120"}, request=req
+            )
+        return httpx.Response(200, json=_OK, request=req)
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+    assert _chat(c, stream=False).status_code == 200
+    (failure,) = _failures(c)
+    assert (failure["status"], failure["retry_after_s"]) == (429, 120)
+
+
+def test_typed_cooldowns_off_restores_the_twice_rule(monkeypatch):
+    monkeypatch.setenv("SMART_ROUTER_TYPED_FAILURE_COOLDOWNS", "false")
+    c = _client(monkeypatch)
+
+    async def fake_post(self, url, **kw):
+        req = httpx.Request("POST", url)
+        c.sent.append(kw["json"]["model"])
+        if "cheap" in kw["json"]["model"]:
+            return httpx.Response(402, text="Insufficient credits", request=req)
+        return httpx.Response(200, json=_OK, request=req)
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+    _chat(c, stream=False)
+    c.sent.clear()
+    _chat(c, stream=False)
+    assert c.sent == ["cheap-coder", "dear-coder"]

@@ -363,6 +363,24 @@ class CapabilityRouter:
         """
         if window_s <= 0 or min_failures <= 0:
             return set()
+        if _settings.get_bool("typed_failure_cooldowns"):
+            # Rest depends on why it failed: out of credit, rate limited, or
+            # anything else (this method's old rule). See failure_cooldown.py.
+            from smart_ai_router import failure_cooldown as _cooldown
+
+            now = datetime.now(timezone.utc)
+            since = (
+                now - timedelta(seconds=_cooldown.ESCALATION_LOOKBACK_S)
+            ).isoformat()
+            rows = self._store.recent_model_failures(since, 5000)
+            return set(
+                _cooldown.benched_until(
+                    rows,
+                    other_window_s=window_s,
+                    other_trip_after=min_failures,
+                    now=now,
+                )
+            )
         since = (datetime.now(timezone.utc) - timedelta(seconds=window_s)).isoformat()
         counts: dict[str, int] = {}
         for row in self._store.recent_model_failures(since, 1000):

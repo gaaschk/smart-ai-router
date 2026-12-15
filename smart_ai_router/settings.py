@@ -128,6 +128,12 @@ def _expect_optional_bump_cap(value: str) -> None:
         _expect_bump_cap(value)
 
 
+def _expect_affinity_mode(value: str) -> None:
+    """cache_affinity is one of off, shadow, on."""
+    if value.strip().lower() not in ("off", "shadow", "on"):
+        raise ValueError("expects off, shadow or on")
+
+
 def _expect_owner_slash_name(value: str) -> None:
     """Refuse anything that isn't `owner/name`.
 
@@ -1057,6 +1063,61 @@ SPECS: tuple[SettingSpec, ...] = (
         help="A model that fails twice inside this window is left out of routing "
         "until the window passes, so a broken model costs one slow request "
         "instead of one per request. 0 disables the cooldown.",
+        validate=_reject_negative,
+    ),
+    SettingSpec(
+        key="typed_failure_cooldowns",
+        env="SMART_ROUTER_TYPED_FAILURE_COOLDOWNS",
+        type="bool",
+        default=True,
+        label="Cooldown by failure type",
+        group="Routing",
+        help="Rest a failing model by why it failed. Out of credit (402, or a "
+        "quota/balance error) benches it for an hour after one failure; a rate "
+        "limit (429) benches it for the provider's Retry-After, or a minute, "
+        "after one failure; anything else keeps the twice-in-the-window rule "
+        "above. A model that fails the same way again soon after coming back "
+        "rests twice as long each time, up to 8x (6 hours at most). Off restores "
+        "the plain twice-in-the-window rule for every failure.",
+    ),
+    SettingSpec(
+        key="cache_affinity",
+        env="SMART_ROUTER_CACHE_AFFINITY",
+        type="str",
+        default="shadow",
+        label="Keep a conversation on one model",
+        group="Routing",
+        help="Prompt caching makes a long conversation's repeated context cheap, "
+        "but only on the model that cached it. When a turn would switch models "
+        "and the previous turn's model still clears this turn's bar, 'on' keeps "
+        "the previous model; 'shadow' (the default) only logs a cache_affinity "
+        "trace event saying what it would have done; 'off' does neither. Only "
+        "applies above the minimum context below and within the price ratio.",
+        validate=_expect_affinity_mode,
+    ),
+    SettingSpec(
+        key="cache_affinity_min_tokens",
+        env="SMART_ROUTER_CACHE_AFFINITY_MIN_TOKENS",
+        type="int",
+        default=4000,
+        label="Model affinity: minimum context (tokens)",
+        group="Routing",
+        help="Below this estimated request size there is too little cached "
+        "context to be worth keeping, so routing picks freely. Providers only "
+        "cache prompts past roughly 1-4k tokens.",
+        validate=_reject_negative,
+    ),
+    SettingSpec(
+        key="cache_affinity_max_price_ratio",
+        env="SMART_ROUTER_CACHE_AFFINITY_MAX_PRICE_RATIO",
+        type="float",
+        default=4.0,
+        label="Model affinity: max price ratio",
+        group="Routing",
+        help="Keep the previous model only if its input price is at most this "
+        "many times the new pick's. Cached input is billed at roughly 10-25% of "
+        "list price, so up to about 4x can still come out cheaper; a free or "
+        "local new pick is never overridden by a paid previous model.",
         validate=_reject_negative,
     ),
     SettingSpec(
