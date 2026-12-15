@@ -34,7 +34,9 @@ import httpx
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
+from smart_ai_router import cache_affinity as _affinity
 from smart_ai_router import capture as _capture
+from smart_ai_router import failure_cooldown as _cooldown
 from smart_ai_router import helper_models as _helpers
 from smart_ai_router import overhead as _overhead
 from smart_ai_router import ops_shadow
@@ -830,6 +832,77 @@ def _request_scope(request: Request) -> ModelScope | None:
             _signup.tier_ceiling(request.app.state.capability_router, record.user)
         )
     return scope if scope.is_restricted else None
+
+
+def _apply_cache_affinity(
+    request: Request,
+    cr,
+    *,
+    mode: str,
+    decision,
+    previous: str | None,
+    est_tokens: int,
+    candidates,
+    pick,
+    exclude: set[str],
+):
+    """Keep the model that answered this conversation's last turn, if it still fits.
+
+    Returns the decision to route on: `decision` unchanged unless mode is 'on' and
+    the previous model clears this turn's bar, is not resting or blocked, sits in
+    the same pool, and costs at most cache_affinity_max_price_ratio times the new
+    pick. Logs a cache_affinity trace event whenever it would keep the previous
+    model, in shadow or on. Never raises: affinity is an optimization, not a gate.
+    """
+    if not previous or previous == decision.model:
+        return decision
+    try:
+        if est_tokens < _settings.get_int("cache_affinity_min_tokens"):
+            return decision
+        if previous in exclude:
+            return decision
+        if candidates is not None and previous not in {s.value for s in candidates}:
+            return decision
+        prev_spec = cr.get_model(previous)
+        new_spec = cr.get_model(decision.model)
+        if prev_spec is None:
+            return decision
+        prev_price = float(getattr(prev_spec, "cost_input", 0.0) or 0.0)
+        new_price = float(getattr(new_spec, "cost_input", 0.0) or 0.0)
+        ratio = float(_settings.get("cache_affinity_max_price_ratio"))
+        if not _affinity.should_keep(
+            previous_price=prev_price, new_price=new_price, max_price_ratio=ratio
+        ):
+            return decision
+        try:
+            kept = pick(prev_spec, exclude)
+        except RuntimeError:
+            return decision
+        if not kept.qualified or kept.model != previous:
+            return decision
+        trace_event(
+            request,
+            "cache_affinity",
+            mode=mode,
+            kept=mode == "on",
+            previous_model=previous,
+            pick_model=decision.model,
+            previous_price_in=prev_price,
+            pick_price_in=new_price,
+            est_tokens=est_tokens,
+        )
+        return kept if mode == "on" else decision
+    except Exception:  # noqa: BLE001 - never let affinity break routing
+        return decision
+
+
+def _retry_after_header(resp) -> str | None:
+    """The provider's Retry-After, if it sent one. Test doubles have no headers."""
+    headers = getattr(resp, "headers", None)
+    try:
+        return headers.get("retry-after") if headers is not None else None
+    except Exception:  # noqa: BLE001 - a header we can't read is one we don't have
+        return None
 
 
 def _bump_shadow_cap() -> float | None:
@@ -1815,6 +1888,27 @@ async def chat_completions(request: Request):
                 outcome="live_selection_failed",
             )
         raise HTTPException(status_code=status, detail=str(exc))
+    affinity_mode = _affinity.mode(_settings.get_str("cache_affinity"))
+    if (
+        affinity_mode != "off"
+        and not canary_used
+        and not explicit_request
+        and exact_model is None
+        and not decision.explored
+    ):
+        decision = _apply_cache_affinity(
+            request,
+            cr,
+            mode=affinity_mode,
+            decision=decision,
+            previous=_affinity.tracker.last_model(user, messages),
+            est_tokens=est_tokens,
+            candidates=candidates,
+            pick=lambda spec, exclude: cr.select_from(
+                [spec], profile, **{**route_kw, "exclude": exclude or None}
+            ),
+            exclude=cooling | circuit_exclusions(),
+        )
     routed_model = decision.model
     request.state.routed_model = routed_model
     request.state.usage_explored = decision.explored
@@ -2133,6 +2227,10 @@ async def chat_completions(request: Request):
         Called only once a reply came back, and read late so a failover's model
         is the one remembered, not the one first picked.
         """
+        try:
+            _affinity.tracker.remember(user, messages, routed_model)
+        except Exception:  # noqa: BLE001 - best-effort
+            pass
         if not tracks:
             return
         try:
@@ -2147,7 +2245,13 @@ async def chat_completions(request: Request):
         except Exception as exc:  # noqa: BLE001 - best-effort
             print(f"[proxy] turn not observed: {exc}", file=sys.stderr)
 
-    def _fail_over(status: int, detail: str, *, attempted: bool = True) -> bool:
+    def _fail_over(
+        status: int,
+        detail: str,
+        *,
+        attempted: bool = True,
+        retry_after: str | None = None,
+    ) -> bool:
         """Record an attempted model failure, then re-point the request at the
         next-best model. False when failover is exhausted or off, in which case
         the caller reports the failure instead.
@@ -2173,6 +2277,7 @@ async def chat_completions(request: Request):
                     detail=detail,
                     user=user,
                     failed_over_to=nxt.model if nxt else "",
+                    retry_after_s=_cooldown.parse_retry_after(retry_after),
                 )
         except Exception:  # noqa: BLE001 — recording is best-effort
             pass
@@ -2238,7 +2343,11 @@ async def chat_completions(request: Request):
                             if resp.status_code >= 400:
                                 err = await resp.aread()
                                 detail = err.decode(errors="replace")
-                                if _fail_over(resp.status_code, detail):
+                                if _fail_over(
+                                    resp.status_code,
+                                    detail,
+                                    retry_after=_retry_after_header(resp),
+                                ):
                                     continue
                                 raise RuntimeError(
                                     f"provider {resp.status_code}: {detail[:500]}"
@@ -2420,7 +2529,11 @@ async def chat_completions(request: Request):
                                     # Record the failed attempt for attribution/quotas
                                     # (no tokens, but the request count matters).
                                     _record(resp.status_code)
-                                    if _fail_over(resp.status_code, detail):
+                                    if _fail_over(
+                                        resp.status_code,
+                                        detail,
+                                        retry_after=_retry_after_header(resp),
+                                    ):
                                         logged = False
                                         scanner = _StreamUsageScanner()
                                         continue
@@ -2521,7 +2634,11 @@ async def chat_completions(request: Request):
                 # exactly this line while six provider 400s went undiagnosable
                 # (2026-10-03). _fail_over prints the body, so the server.err log
                 # alone explains a failed dispatch.
-                if _fail_over(resp.status_code, resp.text):
+                if _fail_over(
+                    resp.status_code,
+                    resp.text,
+                    retry_after=_retry_after_header(resp),
+                ):
                     continue
                 raise HTTPException(status_code=resp.status_code, detail=resp.text)
             break

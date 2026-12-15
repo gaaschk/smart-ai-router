@@ -232,6 +232,25 @@ If **nothing** qualifies, the pick is the *closest miss* — ranked by how far s
 
 Every response carries `X-Prompt-Profile` (the profile in words), `X-Routing-Why` (the binding constraint), `X-Qualified`, and the legacy `X-Domain` / `X-Complexity` derived from the profile.
 
+### Failing models sit out, by why they failed
+
+A model whose dispatch fails before any reply byte is recorded and the request
+fails over to the next pick. With **Cooldown by failure type** on (the default,
+`typed_failure_cooldowns`), how long it then sits out depends on the failure:
+
+| Failure | Benched after | Rest |
+|---|---|---|
+| Out of credit (402, or a quota/balance error body) | 1 failure | 1 hour |
+| Rate limited (429) | 1 failure | the provider's `Retry-After` (up to 1 hour), else 1 minute |
+| Anything else (5xx, connection, other 4xx) | 2 failures inside the window | `failure_cooldown_minutes` |
+
+Each further failure of the same kind within six hours doubles the rest, up to 8×
+and never past six hours, so a model that is down all afternoon costs a few failed
+requests rather than one per window. Turning the setting off restores the plain
+"twice inside the window" rule for every failure; `failure_cooldown_minutes=0`
+turns cooldowns off entirely. The idea comes from magpie's per-failure-class rest
+periods. See `smart_ai_router/failure_cooldown.py`.
+
 ## Earning a place in the orchestrator lane
 
 `smart-orchestrator` admits models from any provider that advertise tool support
@@ -313,6 +332,28 @@ that way, so the Usage page shows the discount rather than a bill nobody was sen
 A hit also logs one line to stderr (`[proxy] cache hit: 62000 of 69000 prompt
 tokens read at 10%`), which is how you confirm it's working. Turn the whole thing
 off from **Settings → Routing** if a provider ever errors on a breakpoint.
+
+### Keeping the cache warm across turns
+
+A cache only pays off on the model that wrote it, and the router re-picks every
+turn. When a conversation's profile wobbles between turns, it can hop between two
+models and re-pay full price for the whole history each time. **Keep a conversation
+on one model** (`cache_affinity`) remembers which model answered each conversation
+(in memory, 15 minutes, keyed like the profile cache) and, when the new pick would
+differ, keeps the previous model if all of these hold:
+
+- the request is at least `cache_affinity_min_tokens` (default 4000) tokens;
+- the previous model still **qualifies** for this turn's profile, in the same pool
+  and key scope, and is not cooling down or behind an open provider circuit;
+- its input price is at most `cache_affinity_max_price_ratio` (default 4×) the new
+  pick's, and the new pick is not free or local.
+
+It never applies to named models, the orchestrator canary, or an explored pick.
+The default is `shadow`: routing is unchanged and each case it would have kept the
+previous model logs a `cache_affinity` trace event (`previous_model`, `pick_model`,
+both input prices, `est_tokens`). Set it to `on` once the events show it fires on
+the sessions you care about; `off` disables it. The idea comes from magpie's
+session affinity.
 
 ## Params vs. the pick
 
