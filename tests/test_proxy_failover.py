@@ -203,6 +203,30 @@ def test_a_request_that_got_no_reply_is_one_free_usage_row(
     )
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_unusable_failover_target_reports_the_original_failure(monkeypatch, stream):
+    """Picking the next model must not turn the failure into a logged success."""
+    from fastapi import HTTPException
+
+    from smart_ai_router.api import proxy
+
+    c = _client(monkeypatch)
+    real = proxy._resolve_provider
+
+    def resolve(model, cr):
+        if "dear" in model:
+            raise HTTPException(status_code=422, detail="no provider")
+        return real(model, cr)
+
+    monkeypatch.setattr(proxy, "_resolve_provider", resolve)
+    r = _chat(c, stream=stream)
+    assert b"model not permitted" in r.content
+    (row,) = c.store.recent_usage("", "1970-01-01")
+    assert (row.status, row.cost_usd, row.prompt_tokens) == (403, 0.0, 0)
+    (failure,) = _failures(c)
+    assert failure["failed_over_to"] == ""
+
+
 def test_a_model_that_keeps_failing_sits_out(monkeypatch):
     c = _client(monkeypatch)
     _chat(c, stream=False)

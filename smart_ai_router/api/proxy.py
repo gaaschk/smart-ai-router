@@ -2269,7 +2269,11 @@ async def chat_completions(request: Request):
         if len(tried) <= _settings.get_int("failover_attempts"):
             try:
                 nxt = _pick(cooling | tried, explore=False)
-            except RuntimeError:
+                # Resolved before anything is recorded or re-pointed: a model
+                # with no usable provider is no failover, and the caller then
+                # reports and logs the failure it already has.
+                target = _resolve_provider(nxt.model, cr)
+            except (RuntimeError, HTTPException):
                 nxt = None
         try:
             if attempted:
@@ -2304,7 +2308,7 @@ async def chat_completions(request: Request):
             not (is_orchestrator or pool_pin or explicit_request)
             and "claude" in routed_model.lower()
         )
-        base_url, api_key, real_model = _resolve_provider(routed_model, cr)
+        base_url, api_key, real_model = target
         routed_spec = cr.get_model(routed_model)
         url = f"{base_url}/chat/completions"
         forward_body["model"] = real_model
