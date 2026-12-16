@@ -120,13 +120,17 @@ def test_sanitizer_redacts_a_capture(tmp_path, capsys):
 
 
 def test_real_trace_replays_cleanly_on_both_paths(results):
-    for path in ("native_chat", "router_chat"):
+    for path in ("native_chat", "router_chat", "router_responses"):
         for row in runs(results, "clean", path):
             assert row["clean_success"], row
             assert row["turns"] == 8 and row["tool_calls"] == 10
             assert row["provider_requests"] == 8 and not row["continuation_drift"]
             assert row["est_cost_usd_low"] <= row["est_cost_usd_high"]
-    for row in runs(results, "clean", "router_chat"):
+            # Replayed at the recorded size, not as short placeholders.
+            assert row["max_request_chars"] > 250_000
+    for row in runs(results, "clean", "router_chat") + runs(
+        results, "clean", "router_responses"
+    ):
         # Valid long tool loop: no false stall, one usage row per request.
         assert [u["status"] for u in row["router_usage"]] == [200] * 8
         assert not any(u["tool_stalled"] for u in row["router_usage"])
@@ -135,7 +139,9 @@ def test_real_trace_replays_cleanly_on_both_paths(results):
 def test_router_failover_is_eventual_not_clean_success(results):
     for row in runs(results, "provider_502_once_at_turn_3", "native_chat"):
         assert not row["task_success"] and "502" in row["error"]
-    for row in runs(results, "provider_502_once_at_turn_3", "router_chat"):
+    for row in runs(results, "provider_502_once_at_turn_3", "router_chat") + runs(
+        results, "provider_502_once_at_turn_3", "router_responses"
+    ):
         assert row["task_success"] and not row["clean_success"]
         assert row["provider_requests"] == 9 and row["provider_errors"] == 1
         assert row["cost_unavailable_calls"] == 1
