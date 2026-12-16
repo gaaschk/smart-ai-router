@@ -1,0 +1,22 @@
+[
+  {
+    "name": "Priya Natarajan",
+    "email": "priya.n@example.org",
+    "phone": "5550104477"
+  },
+  {
+    "name": "Tomasz Wilk",
+    "email": "tomasz.wilk@example.net",
+    "phone": "5550109921"
+  },
+  {
+    "name": "Amara Okafor",
+    "email": "amara@example.com",
+    "phone": "15550103305"
+  },
+  {
+    "name": "Liu Wei",
+    "email": "liu.wei@example.org",
+    "phone": "5550107788"
+  }
+]
