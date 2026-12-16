@@ -2,11 +2,22 @@
 
 from __future__ import annotations
 
+import json
+import sqlite3
+import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-import sqlite3
 
-from scripts.bench_hermes import estimate_next, next_run_allowed, run_usage
+from scripts.bench_hermes import (
+    SETUPS,
+    estimate_next,
+    hermes_cmd,
+    main,
+    next_run_allowed,
+    run_usage,
+    schedule,
+)
+from scripts.bench_hermes_tasks import TASKS
 
 T0 = datetime(2026, 12, 16, 18, 0, tzinfo=timezone.utc)
 
@@ -66,3 +77,110 @@ def test_budget_blocks_run_that_would_cross_cap():
 def test_estimate_next_defaults_then_max():
     assert estimate_next([]) == 0.50
     assert estimate_next([0.1, 0.4]) == 0.4
+
+
+# --- runner (Task 3) ---------------------------------------------------------
+
+
+IDS = [t.id for t in TASKS]
+
+
+class FakeDocker:
+    """Stands in for subprocess.run: logs one usage row per Hermes run."""
+
+    def __init__(self, db: Path, cost: float = 0.01, raise_timeout: bool = False):
+        self.db, self.cost, self.raise_timeout = db, cost, raise_timeout
+        self.runs: list[list[str]] = []
+        self.removed: list[str] = []
+
+    def __call__(self, args, **kwargs):
+        if args[:3] == ["docker", "rm", "-f"]:
+            self.removed.append(args[3])
+            return subprocess.CompletedProcess(args, 0, "", "")
+        self.runs.append(args)
+        con = sqlite3.connect(self.db)
+        con.execute(
+            "INSERT INTO usage_log (ts, key_prefix, routed_model, prompt_tokens,"
+            " completion_tokens, cost_usd, status, cached_tokens)"
+            " VALUES (?, 'sk-bench', 'm/x', 10, 1, ?, 200, 0)",
+            (datetime.now(timezone.utc).isoformat(), self.cost),
+        )
+        con.commit()
+        con.close()
+        if self.raise_timeout:
+            raise subprocess.TimeoutExpired(args, kwargs.get("timeout"))
+        return subprocess.CompletedProcess(args, 0, "final answer", "")
+
+
+def _argv(tmp_path: Path, db: Path, *extra: str) -> list[str]:
+    template = tmp_path / "template"
+    template.mkdir(exist_ok=True)
+    (template / "config.yaml").write_text("model: {}\n")
+    return [
+        "--results", str(tmp_path / "results.json"),
+        "--template", str(template),
+        "--work-root", str(tmp_path / "runs"),
+        "--db", str(db),
+        "--key-prefix", "sk-bench",
+        *extra,
+    ]  # fmt: skip
+
+
+def _results(tmp_path: Path) -> list[dict]:
+    return json.loads((tmp_path / "results.json").read_text())["runs"]
+
+
+def test_schedule_alternates_and_counts():
+    s = schedule(IDS, reps=2)
+    assert len(s) == 40 and len(set(s)) == 40
+    assert s[0][0] == s[1][0] and (s[0][1], s[1][1]) == ("A", "B")
+    assert SETUPS == {
+        "A": "smart-auto",
+        "B": "openrouter/~anthropic/claude-sonnet-latest",
+    }
+
+
+def test_resume_skips_done_runs(tmp_path):
+    db = _usage_db(tmp_path / "u.db", [])
+    done = [
+        {"task": t, "setup": s, "rep": r, "usage": {"cost_usd": 0.0}}
+        for t, s, r in schedule(IDS)[:3]
+    ]
+    (tmp_path / "results.json").write_text(json.dumps({"runs": done}))
+    fake = FakeDocker(db)
+    main(_argv(tmp_path, db), exec_fn=fake, settle_s=0)
+    assert len(fake.runs) == 37
+    assert len(_results(tmp_path)) == 40
+
+
+def test_timeout_recorded_as_fail_with_usage(tmp_path):
+    db = _usage_db(tmp_path / "u.db", [])
+    fake = FakeDocker(db, raise_timeout=True)
+    main(
+        _argv(tmp_path, db, "--only", "script_run", "--reps", "1"),
+        exec_fn=fake,
+        settle_s=0,
+    )
+    runs = _results(tmp_path)
+    assert len(runs) == 2
+    assert all(r["passed"] is False and "timeout" in r["note"] for r in runs)
+    assert all(r["usage"]["calls"] == 1 for r in runs)
+    assert len(fake.removed) == 2  # the orphaned containers are killed
+
+
+def test_budget_stop_before_crossing_cap(tmp_path):
+    db = _usage_db(tmp_path / "u.db", [])
+    fake = FakeDocker(db, cost=4.0)
+    main(_argv(tmp_path, db, "--cap", "10"), exec_fn=fake, settle_s=0)
+    # A then B at $4 each = $8; the next A is estimated at $4 and would cross $10.
+    assert len(fake.runs) == 2
+    assert sum(r["usage"]["cost_usd"] for r in _results(tmp_path)) <= 10
+
+
+def test_hermes_cmd_never_mounts_kevins_hermes(tmp_path):
+    argv = hermes_cmd(
+        "smart-auto", tmp_path / "hermes-bench" / "d", tmp_path / "w", "n"
+    )
+    assert not any("Services/hermes/" in a for a in argv)
+    assert argv[:3] == ["docker", "run", "--rm"]
+    assert "smart-auto" in argv
