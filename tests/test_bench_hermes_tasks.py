@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 import shutil
 
 import pytest
@@ -63,12 +64,19 @@ def test_rubric_tasks_return_none(task, tmp_path):
 
 
 def test_fixtures_hold_no_private_text():
-    banned = ("kevin", "gaasch", "@gmail", "sk-")
-    texts = [
-        p.read_text(errors="ignore").lower()
-        for p in TASKS_DIR.rglob("*")
-        if p.is_file()
+    banned = ("kevin", "gaasch", "@gmail")
+    key = re.compile(r"sk-(smart|or|ant|proj)-[a-z0-9]")
+    repo = TASKS_DIR.parents[1]
+    published = [
+        *TASKS_DIR.rglob("*"),
+        repo / "scripts" / "bench_hermes.py",
+        repo / "scripts" / "bench_hermes_tasks.py",
+        *(repo / "docs" / "investigations" / "hermes-cost-2026-12").rglob("*"),
+        repo / "docs/superpowers/specs/2026-12-16-hermes-cost-comparison-design.md",
+        repo / "docs/superpowers/plans/2026-12-16-hermes-cost-comparison.md",
     ]
+    texts = [p.read_text(errors="ignore").lower() for p in published if p.is_file()]
     texts += [t.prompt.lower() for t in TASKS]
     for text in texts:
         assert not any(b in text for b in banned)
+        assert not key.search(text)

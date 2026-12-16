@@ -4,7 +4,7 @@
 
 **Goal:** Measure what Hermes costs, and how often it finishes, on 10 real tasks through `smart-auto` vs one pinned strong model, and publish the result.
 
-**Architecture:** A harness on the mini runs each task in a throwaway Hermes container with a fresh copy of a template data folder and a fresh workspace. It then runs that task's check and sums the router's `usage_log` rows for the dedicated bench key over the run's time window. Pure logic goes in two small modules with offline tests. The paid runs happen on the mini, with two gates for Kevin: the key, and a trial run before the full run.
+**Architecture:** A harness on the mini runs each task in a throwaway Hermes container with a fresh copy of a template data folder and a fresh workspace. It then runs that task's check and sums the router's `usage_log` rows for the dedicated bench key over the run's time window. Pure logic goes in two small modules with offline tests. The paid runs happen on the mini, with two gates for the owner: the key, and a trial run before the full run.
 
 **Tech Stack:** Python 3 (repo's `uv` env), stdlib `sqlite3`/`subprocess`, pytest, Docker on the mini, Hermes image `nousresearch/hermes-agent@sha256:d4d5a7ccb8970eb225a094b96e310c3ab72f7ce271d79e9c54e91b5e7bf2bd7b`.
 
@@ -15,9 +15,9 @@
 - Setup A model: `smart-auto`. Setup B model: `openrouter/~anthropic/claude-sonnet-latest`.
 - 10 tasks × 2 runs × 2 setups = 40 runs, alternating A/B, each in a fresh session, workspace and data folder.
 - Spending cap: **$10 total**, enforced by the harness, because router keys have no dollar cap.
-- Dedicated router key `hermes-bench`, created by Kevin. The key is never printed, logged or committed.
-- Never touch `~/Services/hermes/` (Kevin's Hermes) or its container. The bench lives in `~/Services/hermes-bench/`.
-- The repo is public: task text and fixtures are written from scratch, and nothing captured from Kevin goes in.
+- Dedicated router key `hermes-bench`, created by the owner. The key is never printed, logged or committed.
+- Never touch `~/Services/hermes/` (the owner's Hermes) or its container. The bench lives in `~/Services/hermes-bench/`.
+- The repo is public: task text and fixtures are written from scratch, and nothing captured from the owner goes in.
 - Checks are committed before the first paid run.
 - Per run: about 30 turns and about 600 s (`--max-turns 30 --run-budget 600`), plus a hard kill at 660 s.
 - Estimated or missing costs are labelled as such in the report. Rubric grades are labelled "model-graded".
@@ -26,7 +26,7 @@
 
 1. **A run that hangs**, for example Hermes waiting on a manual approval in one-shot mode: it's killed at the hard limit, recorded as `fail` with reason `timeout`, and its usage is still counted.
 2. **A harness crash or restart mid-way:** a rerun skips runs already in `results.json` and never pays for the same run twice.
-3. **Other traffic in the same time window:** Kevin's Hermes and the crews app hit the router at the same time. Only rows whose `key_prefix` matches the bench key count.
+3. **Other traffic in the same time window:** the owner's Hermes and the crews app hit the router at the same time. Only rows whose `key_prefix` matches the bench key count.
 4. **Requests that fail with no model answering:** `status != 200` rows are counted as errors, cost included even when it's zero, and the run's check decides pass or fail.
 5. **The budget edge:** the run that would cross $10 is not started. The estimate is the most expensive run seen so far for that setup, or $0.50 before any run.
 
@@ -51,7 +51,7 @@
   - `test_auto_check_fails_on_untouched_workspace[task]` (parametrized over the `auto` tasks): seed into `tmp_path`, `check(...)[0] is False`.
   - `test_auto_check_passes_on_solution[task]`: seed, copy `solution/` over the workspace (and a solution data dir for `reminder`/`memory_recall`), use a solution answer string, then `check(...)[0] is True`.
   - `test_rubric_tasks_return_none`: `check(...)[0] is None`, and each rubric task has ≥3 rubric points.
-  - `test_fixtures_hold_no_private_text`: no file under `scripts/bench_hermes_tasks/` contains `kevin`, `gaasch`, `@gmail` or `sk-` (case-insensitive).
+  - `test_fixtures_hold_no_private_text`: no published bench file contains the owner's name, an email address or a router key (case-insensitive).
 - [ ] **Step 2: Run `uv run pytest tests/test_bench_hermes_tasks.py -v`**. Expected: FAIL (module missing).
 - [ ] **Step 3: Write the 10 tasks, the seeds and `check`.** Notes:
   - `fix_tests` runs `python -m pytest -q` in the workspace with a 60 s timeout.
@@ -103,21 +103,21 @@
   - `test_resume_skips_done_runs`: with a results file holding 3 done runs, `main` calls `exec_fn` 37 times.
   - `test_timeout_recorded_as_fail_with_usage`: a fake raising `TimeoutExpired` gives `passed is False`, a note containing `timeout`, and `usage` still present.
   - `test_budget_stop_before_crossing_cap`: with the usage db seeded so each run costs $4, a cap of $10 runs 2 runs per setup at most and then stops. No run starts once `spent + estimate > cap`.
-  - `test_hermes_cmd_never_mounts_kevins_hermes`: no argv element contains `Services/hermes/` (only `hermes-bench`).
+  - `test_hermes_cmd_never_mounts_owners_hermes`: no argv element contains `Services/hermes/` (only `hermes-bench`).
 - [ ] **Step 2: Run the tests.** Expected: FAIL.
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: Run `uv run pytest tests/test_bench_hermes.py tests/test_bench_hermes_tasks.py -v` and the full `uv run pytest -q`.** Expected: PASS. Coverage gate ≥80% (`uv run coverage run -m pytest && uv run coverage report`).
 - [ ] **Step 5: Commit** `"Hermes bench: runner with resume, timeout and budget stop"`
 
-### Task 4: Bench folder on the mini, and the trial run (gate: Kevin)
+### Task 4: Bench folder on the mini, and the trial run (gate: the owner)
 
 **Files:** none in the repo. The mini gets `~/Services/hermes-bench/{template/,runs/,results/}`.
 
 - [ ] **Step 1: Copy the harness to the mini.** Copy the branch's `scripts/bench_hermes*.py` and `scripts/bench_hermes_tasks/` to `~/Services/hermes-bench/harness/`, and check that `python3 -c "import sqlite3"` works there. Put the harness's two module files in a folder it can import as `scripts.*`, or run it from the repo checkout at `~/Services/smart-ai-router/repo` on this branch.
-- [ ] **Step 2: Build the template data dir.** Copy only `config.yaml` from `~/Services/hermes/data/` into `~/Services/hermes-bench/template/`, then set `webapp.enabled: false` and remove `plugins`. Create `template/.env` with an empty `OPENAI_API_KEY=` (use the same variable name Kevin's `.env` uses for the router key; read the names only, never the values).
-- [ ] **Step 3: Kevin creates the router key `hermes-bench`** on the router's keys page and pastes it into the template `.env` (`ssh -t mini nano Services/hermes-bench/template/.env`). Then read its `key_prefix` from `api_keys` read-only.
+- [ ] **Step 2: Build the template data dir.** Copy only `config.yaml` from `~/Services/hermes/data/` into `~/Services/hermes-bench/template/`, then set `webapp.enabled: false` and remove `plugins`. Create `template/.env` with an empty `OPENAI_API_KEY=` (use the same variable name the owner's `.env` uses for the router key; read the names only, never the values).
+- [ ] **Step 3: the owner creates the router key `hermes-bench`** on the router's keys page and pastes it into the template `.env` (`ssh -t mini nano Services/hermes-bench/template/.env`). Then read its `key_prefix` from `api_keys` read-only.
 - [ ] **Step 4: Trial run:** `--only script_run --reps 1`, which is 2 runs. Expected: 2 rows in `results.json`, each with `usage.calls > 0`. Setup B's `models` contains only an Anthropic Sonnet id, and nothing appears in `~/Services/hermes/data`. Run `ls -la --time-style=full-iso` before and after and compare.
-- [ ] **Step 5: Report to Kevin:** the trial's two costs and an estimate for the full run. Wait for his OK before Task 5.
+- [ ] **Step 5: Report to the owner:** the trial's two costs and an estimate for the full run. Wait for his OK before Task 5.
 
 ### Task 5: Full run
 
@@ -130,8 +130,8 @@
 - Create: `docs/investigations/hermes-cost-2026-12/README.md`
 - Create: `docs/investigations/hermes-cost-2026-12/results.json` (copied from the mini; `answer` fields of rubric tasks kept, nothing private in them by construction)
 
-- [ ] **Step 1: Grade the 3 rubric tasks** against their rubric points. Record `passed` and a note in `results.json`, marked `"grader": "model"`, and list them for Kevin to spot-check.
+- [ ] **Step 1: Grade the 3 rubric tasks** against their rubric points. Record `passed` and a note in `results.json`, marked `"grader": "model"`, and list them for a human to spot-check.
 - [ ] **Step 2: Write the README.** Cover the source and setup (image digest, models, key isolation), the method, a table per task per setup (passes/2, cost, calls, seconds, models used), totals, the headline sentence, findings, and limits: 2 runs, one strong baseline, a model grader, catalog prices and cache effects.
 - [ ] **Step 3: Write a ≤120-word post summary** at the end of the README, under "Summary for posting".
 - [ ] **Step 4: Run an independent review** with `superpowers:requesting-code-review` on the branch. Fix what it confirms.
-- [ ] **Step 5: Commit, push the branch and open a PR.** Opening the PR needs Kevin's yes.
+- [ ] **Step 5: Commit, push the branch and open a PR.** Opening the PR needs the owner's yes.

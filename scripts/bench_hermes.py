@@ -75,6 +75,11 @@ SETUPS = {"A": "smart-auto", "B": "openrouter/~anthropic/claude-sonnet-latest"}
 IMAGE = "nousresearch/hermes-agent@sha256:d4d5a7ccb8970eb225a094b96e310c3ab72f7ce271d79e9c54e91b5e7bf2bd7b"
 HARD_TIMEOUT_S = 660
 TAIL = timedelta(seconds=5)
+DOCKER_ERROR = 125  # `docker run` itself failed: not a Hermes result
+
+
+class DockerError(RuntimeError):
+    """Docker could not start the run; nothing about the task is known."""
 
 
 def schedule(task_ids: list[str], reps: int = 2) -> list[tuple[str, str, int]]:
@@ -84,7 +89,7 @@ def schedule(task_ids: list[str], reps: int = 2) -> list[tuple[str, str, int]]:
 
 def hermes_cmd(model: str, data_dir: Path, name: str) -> list[str]:
     """The task folder is data_dir/workspace: Hermes's file tools only write under
-    /opt/data (HERMES_WRITE_SAFE_ROOT), as in Kevin's own Hermes."""
+    /opt/data (HERMES_WRITE_SAFE_ROOT), as in the owner's own Hermes."""
     return [
         "docker", "run", "--rm", "--name", name,
         "-e", "HERMES_UID=501", "-e", "HERMES_GID=20",
@@ -116,6 +121,8 @@ def run_one(
     (data / ".bench_prompt").write_text(task.prompt)
     name = f"hermes-bench-{task.id}-{setup}-{rep}".replace("_", "-")
 
+    # A harness killed mid-run can leave this container behind; its name would clash.
+    exec_fn(["docker", "rm", "-f", name], capture_output=True, text=True)
     start = datetime.now(timezone.utc)
     t0 = time.monotonic()
     answer, timed_out = "", False
@@ -126,6 +133,8 @@ def run_one(
             text=True,
             timeout=HARD_TIMEOUT_S,
         )
+        if done.returncode == DOCKER_ERROR:
+            raise DockerError((done.stderr or "")[-500:])
         answer = (done.stdout or "") + (
             f"\n[stderr] {done.stderr[-2000:]}" if done.returncode else ""
         )
@@ -185,17 +194,21 @@ def main(
                 f"budget stop: spent ${spent:.4f}, next run est ${est:.4f}, cap ${args.cap}"
             )
             return 0
-        result = run_one(
-            task_by_id(task_id),
-            setup,
-            rep,
-            template_dir=args.template,
-            work_root=args.work_root,
-            db_path=args.db,
-            key_prefix=args.key_prefix,
-            exec_fn=exec_fn,
-            settle_s=settle_s,
-        )
+        try:
+            result = run_one(
+                task_by_id(task_id),
+                setup,
+                rep,
+                template_dir=args.template,
+                work_root=args.work_root,
+                db_path=args.db,
+                key_prefix=args.key_prefix,
+                exec_fn=exec_fn,
+                settle_s=settle_s,
+            )
+        except DockerError as exc:
+            print(f"docker error on {task_id} {setup} rep{rep}, not recorded: {exc}")
+            return 2
         runs.append(result)
         args.results.parent.mkdir(parents=True, exist_ok=True)
         args.results.write_text(json.dumps({"runs": runs}, indent=2) + "\n")

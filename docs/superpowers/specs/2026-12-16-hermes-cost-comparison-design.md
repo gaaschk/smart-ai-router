@@ -1,10 +1,10 @@
 # Hermes cost comparison: smart-auto vs one strong model
 
-Date: 2026-12-16 · Status: approved by Kevin ("do it")
+Date: 2026-12-16 · Status: approved by the owner ("do it")
 
 ## Why
 
-Kevin's goal is traffic and reputation first, with model bills that pay for themselves. The pitch to people who host Hermes themselves is "the same assistant, for less money", with Smart AI Router as the reason. Nothing backs that claim yet. This test produces the number: **the same assistant, X% cheaper, finishing Y of Z tasks**, or shows where the router falls short.
+the owner's goal is traffic and reputation first, with model bills that pay for themselves. The pitch to people who host Hermes themselves is "the same assistant, for less money", with Smart AI Router as the reason. Nothing backs that claim yet. This test produces the number: **the same assistant, X% cheaper, finishing Y of Z tasks**, or shows where the router falls short.
 
 ## Goals
 
@@ -13,7 +13,7 @@ Kevin's goal is traffic and reputation first, with model bills that pay for them
   - **B: one strong fixed model** through the same router: `openrouter/~anthropic/claude-sonnet-latest` ($2 in / $10 out per 1M tokens in the catalog). Pinned by exact name, so it goes through the same plumbing and gets logged the same way.
 - 10 tasks, 2 runs per task per setup (40 runs), each in a fresh session.
 - Per task and in total: pass/fail, cost, model calls, time taken and the models used.
-- A report in `docs/investigations/hermes-cost-2026-12/`, plus a short summary Kevin can post.
+- A report in `docs/investigations/hermes-cost-2026-12/`, plus a short summary the owner can post.
 
 ## Non-goals
 
@@ -23,7 +23,7 @@ Kevin's goal is traffic and reputation first, with model bills that pay for them
 
 ## Anti-goals (failure even if it runs)
 
-- Polluting Kevin's own Hermes: its memory, sessions, Telegram bot or cron jobs.
+- Polluting the owner's own Hermes: its memory, sessions, Telegram bot or cron jobs.
 - Spending more than **$10** in total.
 - Committing anything private to this public repo, such as keys or captured personal text.
 - Grading that favors one side, such as checks written after seeing results.
@@ -34,7 +34,7 @@ Kevin's goal is traffic and reputation first, with model bills that pay for them
 - Hermes runs one-shot with `hermes chat -Q -q … -m MODEL --max-turns N --run-budget S`.
 - The router logs every request in `usage_log` (`key_prefix`, `routed_model`, tokens, `cached_tokens`, `cost_usd`, `status`). Exact model names are pinned (`exact_model` in `api/proxy.py`).
 - API keys have request and token limits but **no dollar cap**, so the harness enforces $10 itself.
-- Kevin's Hermes uses `approvals.mode: manual`. Commands flagged as dangerous are refused in one-shot mode. The tasks avoid them, and both setups face the same rule.
+- the owner's Hermes uses `approvals.mode: manual`. Commands flagged as dangerous are refused in one-shot mode. The tasks avoid them, and both setups face the same rule.
 
 ## Approaches
 
@@ -44,8 +44,8 @@ Kevin's goal is traffic and reputation first, with model bills that pay for them
 
 ## Design
 
-- **Isolation:** a throwaway Hermes container from the same pinned image, with its own data folder (`~/Services/hermes-bench/` on the mini). It copies only `config.yaml` and uses a **new dedicated router key**, which Kevin creates (`hermes-bench`). It has no Telegram and no webapp. Its usage is told apart by `key_prefix`.
-- **Tasks:** 10, chosen to cover what Hermes is being trialled for, since Kevin didn't name a mix (my call):
+- **Isolation:** a throwaway Hermes container from the same pinned image, with its own data folder (`~/Services/hermes-bench/` on the mini). It copies only `config.yaml` and uses a **new dedicated router key**, which the owner creates (`hermes-bench`). It has no Telegram and no webapp. Its usage is told apart by `key_prefix`.
+- **Tasks:** 10, chosen to cover what Hermes is being trialled for, since the owner didn't name a mix (my call):
   1. Write a script and run it (automatic check: output matches).
   2. Fix a bug in a small Python project so its tests pass (automatic check: pytest).
   3. Analyse a provided CSV and answer with numbers (automatic check: values match).
@@ -56,7 +56,7 @@ Kevin's goal is traffic and reputation first, with model bills that pay for them
   8. Look something up on the web and summarize it with sources (rubric).
   9. Summarize a provided long document (rubric with required points).
   10. Draft a short email from notes (rubric).
-- **Checks** are written and committed before the first paid run. Rubric tasks list the required points. I grade them, labelled as model-graded, and Kevin spot-checks.
+- **Checks** are written and committed before the first paid run. Rubric tasks list the required points. I grade them, labelled as model-graded, and the owner spot-checks.
 - **Harness:** a script in `scripts/bench_hermes/`, run on the mini, that:
   - copies a clean workspace for each run;
   - runs Hermes with a turn limit and a time limit;

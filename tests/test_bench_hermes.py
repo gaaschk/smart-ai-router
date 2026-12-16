@@ -165,7 +165,8 @@ def test_timeout_recorded_as_fail_with_usage(tmp_path):
     assert len(runs) == 2
     assert all(r["passed"] is False and "timeout" in r["note"] for r in runs)
     assert all(r["usage"]["calls"] == 1 for r in runs)
-    assert len(fake.removed) == 2  # the orphaned containers are killed
+    # one clean-up before each run, one kill of each timed-out container
+    assert len(fake.removed) == 4
 
 
 def test_budget_stop_before_crossing_cap(tmp_path):
@@ -177,7 +178,7 @@ def test_budget_stop_before_crossing_cap(tmp_path):
     assert sum(r["usage"]["cost_usd"] for r in _results(tmp_path)) <= 10
 
 
-def test_hermes_cmd_never_mounts_kevins_hermes(tmp_path):
+def test_hermes_cmd_never_mounts_owners_hermes(tmp_path):
     argv = hermes_cmd("smart-auto", tmp_path / "hermes-bench" / "d", "n")
     assert not any("Services/hermes/" in a for a in argv)
     assert argv[:3] == ["docker", "run", "--rm"]
@@ -186,7 +187,7 @@ def test_hermes_cmd_never_mounts_kevins_hermes(tmp_path):
 
 def test_workspace_lives_inside_hermes_data_dir(tmp_path):
     # Hermes only lets its file tools write under /opt/data (HERMES_WRITE_SAFE_ROOT),
-    # as in Kevin's own Hermes, so the task folder must sit inside the data dir.
+    # as in the owner's own Hermes, so the task folder must sit inside the data dir.
     argv = hermes_cmd("smart-auto", tmp_path / "d", "n")
     assert argv.count("-v") == 1
     assert argv[argv.index("--in") + 1] == "/opt/data/workspace"
@@ -201,3 +202,42 @@ def test_workspace_lives_inside_hermes_data_dir(tmp_path):
     assert (data / "workspace" / "numbers.txt").exists()
     assert (data / ".bench_prompt").exists()
     assert not (data / "workspace" / ".prompt").exists()
+
+
+def test_stale_container_removed_before_each_run(tmp_path):
+    # A crashed earlier harness can leave a container with the same name behind.
+    db = _usage_db(tmp_path / "u.db", [])
+    calls: list[list[str]] = []
+    fake = FakeDocker(db)
+
+    def spy(args, **kwargs):
+        calls.append(args)
+        return fake(args, **kwargs)
+
+    main(
+        _argv(tmp_path, db, "--only", "script_run", "--reps", "1"),
+        exec_fn=spy,
+        settle_s=0,
+    )
+    runs = [i for i, a in enumerate(calls) if a[:2] == ["docker", "run"]]
+    for i in runs:
+        assert calls[i - 1][:3] == ["docker", "rm", "-f"]
+        assert calls[i - 1][3] == calls[i][calls[i].index("--name") + 1]
+
+
+def test_docker_error_is_not_recorded_as_a_task_fail(tmp_path):
+    # Exit 125 is Docker failing to start the container, not Hermes failing the task.
+    db = _usage_db(tmp_path / "u.db", [])
+
+    def broken(args, **kwargs):
+        if args[:3] == ["docker", "rm", "-f"]:
+            return subprocess.CompletedProcess(args, 0, "", "")
+        return subprocess.CompletedProcess(args, 125, "", "docker: Conflict.")
+
+    rc = main(
+        _argv(tmp_path, db, "--only", "script_run", "--reps", "1"),
+        exec_fn=broken,
+        settle_s=0,
+    )
+    assert rc != 0
+    assert not (tmp_path / "results.json").exists()

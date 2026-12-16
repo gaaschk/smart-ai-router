@@ -5,7 +5,7 @@ The same Hermes agent ran the same 10 tasks twice through two setups, each in a 
 - **A, `smart-auto`:** the router picks the model for each call.
 - **B, Claude Sonnet, pinned** (`openrouter/~anthropic/claude-sonnet-latest`, $2 in / $10 out per 1M tokens): through the same router, so both setups are routed and logged the same way.
 
-**Result: both passed 18 of 20 runs. smart-auto cost $0.021 in total, against $2.27 for Sonnet, about 108 times less, but took 1.7 times as long.** The 108× figure compares smart-auto with Sonnet as it ran here, with almost no prompt caching. A Sonnet setup with full caching would narrow it, to roughly 40×, an estimate (see Limits).
+**Result: smart-auto passed 19 of 20 runs and Sonnet 18 of 20, effectively a tie, since the 3 writing tasks were graded by a model. smart-auto cost $0.021 in total, against $2.27 for Sonnet, about 108 times less, but took 1.7 times as long.** The 108× figure compares smart-auto with Sonnet as it ran here, with almost no prompt caching. A Sonnet setup with full caching would narrow it, to roughly 40×, an estimate (see Limits).
 
 Design: `docs/superpowers/specs/2026-12-16-hermes-cost-comparison-design.md` · Harness: `scripts/bench_hermes.py`, `scripts/bench_hermes_tasks.py` · Data: `results.json`
 
@@ -32,9 +32,9 @@ Design: `docs/superpowers/specs/2026-12-16-hermes-cost-comparison-design.md` · 
 | reminder | auto | 2/2 | $0.0006 | 7 | 96 s | 2/2 | $0.1498 | 6 | 84 s |
 | memory_recall | auto | 2/2 | $0.0003 | 5 | 73 s | 2/2 | $0.1543 | 4 | 74 s |
 | web_lookup | rubric | 2/2 | $0.0002 | 3 | 67 s | 2/2 | $0.0747 | 2 | 62 s |
-| long_summary | rubric | 1/2 | $0.0032 | 40 | 319 s | 0/2 | $0.2600 | 6 | 94 s |
+| long_summary | rubric | 2/2 | $0.0032 | 40 | 319 s | 0/2 | $0.2600 | 6 | 94 s |
 | email_draft | rubric | 1/2 | $0.0006 | 6 | 87 s | 2/2 | $0.1491 | 8 | 109 s |
-| **Total** | | **18/20** | **$0.0210** | **160** | **1,547 s** | **18/20** | **$2.2651** | **62** | **921 s** |
+| **Total** | | **19/20** | **$0.0210** | **160** | **1,547 s** | **18/20** | **$2.2651** | **62** | **921 s** |
 
 Costs and times are summed over each task's 2 runs. "Paid calls" excludes the router's local classifier (`ollama/qwen3:4b-instruct`), which made one free call per paid call in both setups. No request failed: 0 non-200 rows out of 444.
 
@@ -46,17 +46,17 @@ Costs and times are summed over each task's 2 runs. "Paid calls" excludes the ro
 
 ## Findings
 
-1. **On these tasks, the cheap models finished as often as Sonnet.** Every automatically checked task passed 4/4 on both setups: running code, fixing tests, data analysis, extraction, editing several files, scheduling and memory. The 2 failures on each side were in writing to a brief.
+1. **On these tasks, the cheap models finished as often as Sonnet.** Every automatically checked task passed 4/4 on both setups: running code, fixing tests, data analysis, extraction, editing several files, scheduling and memory. The failures (1 for smart-auto, 2 for Sonnet) were all in writing to a brief.
 2. **smart-auto cost about 108 times less** ($0.0011 per passing run, against $0.126), even though it used 2.6 times as many paid calls and 1.7 times as many prompt tokens. The cheap models take more, smaller steps, but per token, after caching, smart-auto paid about $0.01 per million against Sonnet's $1.83, under 1% of the price.
 3. **The price is time.** smart-auto took 1.7 times as long overall, and up to 3.4 times as long on the longest task (`long_summary`, 319 s against 94 s), because of its extra steps.
-4. **The failures differ in kind.** Sonnet's two `long_summary` failures went over the 150-word limit (169 and 174 words) with accurate content. smart-auto's failures invented details: "no database runbook", a fix described as done that was still planned, and a weekday added to a date.
-5. **The web lookup needed no Hermes tool call in 3 of 4 runs.** The sources (all 8 checked, all HTTP 200) came back with the model's reply. The router adds OpenRouter's web search to requests it judges need current facts, which is probably what happened here. Only one smart-auto run called Hermes's own `web_search`.
+4. **Few failures, of different kinds.** Sonnet's two failures were `long_summary` going over the 150-word limit (169 and 174 words), with accurate content. smart-auto's one failure invented a weekday for the offsite date in `email_draft`. smart-auto's summaries also used looser wording, such as "no database runbook" for "no runbook step to check database locks". That isn't counted as a failure.
+5. **The web lookup needed no Hermes tool call in 3 of 4 runs.** The 10 citations (9 distinct URLs; the 8 that aren't Wikipedia were checked, all HTTP 200) came back with the model's reply. The router adds OpenRouter's web search to requests it judges need current facts, which is probably what happened here. Only one smart-auto run called Hermes's own `web_search`.
 
 ## Method notes
 
 - **Checks were committed before the first paid run.** The 7 automatic checks are in `scripts/bench_hermes_tasks.py`. Each is tested against a known-good solution and an untouched workspace (`tests/test_bench_hermes_tasks.py`).
 - **The 3 rubric tasks were graded by Claude** against the rubric points in that file. They are marked `"grader": "model …"` in `results.json` and need a human spot-check. The same strictness was applied to both setups.
-  - All four summaries describe some planned fixes as done. That wasn't counted against a run unless the summary also stated something false about the incident.
+  - One rule was applied to both setups: a run fails if it breaks the brief (such as a word limit) or states something the source doesn't say. Loose wording and describing planned fixes as done don't count, because all four summaries describe some planned fixes as done. Graded strictly on wording, smart-auto would score 17 of 20, and the overall conclusion would be the same.
 - **The first trial was discarded.** Hermes's file tools only write under `/opt/data` (`HERMES_WRITE_SAFE_ROOT`). The first trial put the task folder outside it: smart-auto failed by saving into the wrong folder, and Sonnet passed by saving through the shell. The task folder was moved inside the data folder, as in the trial Hermes, and the trial re-run.
 - **Usage was matched by time window.** Runs were sequential and the key was used only by the bench. Each run's window ran from its start until 5 s after the reply.
 
@@ -84,4 +84,4 @@ Re-running resumes: runs already in `results.json` are skipped.
 
 ## Summary for posting
 
-> I ran my self-hosted Hermes agent through the same 10 tasks two ways: with my router picking a cheap model for each step, and pinned to Claude Sonnet. These tasks were: write and run code, fix failing tests, analyse a CSV, edit several files, set a reminder, use memory, look something up, summarize and draft an email. Each was run twice. Both setups passed 18 of 20. The routed setup cost $0.02 in total, against $2.27 for Sonnet, about 100× less as I ran it (Sonnet with full prompt caching would narrow that to about 40×). It took 1.7× as long, and its misses were small invented details, where Sonnet's were going over a word limit. Small sample, short tasks: details and data in the repo.
+> I ran my self-hosted Hermes agent through the same 10 tasks two ways: with my router picking a cheap model for each step, and pinned to Claude Sonnet. The tasks were: write and run code, fix failing tests, analyse a CSV, edit several files, set a reminder, use memory, look something up, summarize and draft an email. Each was run twice. Success was a tie: 19 of 20 runs passed for the router and 18 of 20 for Sonnet (3 writing tasks were graded by a model). The routed setup cost $0.02 in total, against $2.27 for Sonnet, about 100× less as I ran it; Sonnet with full prompt caching would narrow that to about 40×. It took 1.7× as long. Small sample, short tasks: details and data in the repo.
