@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from contextlib import AsyncExitStack, ExitStack
+from contextlib import AsyncExitStack, ExitStack, contextmanager
 import hashlib
 import json
 import os
@@ -150,9 +150,12 @@ def native_reply(response, stream):
     }
 
 
-async def replay_one(fixture, scenario, protocol, stream):
-    provider = ProviderReplay(fixture, scenario)
-    transport = httpx.MockTransport(provider.handle_async)
+@contextmanager
+def offline_router(transport, usd_in, usd_out):
+    """In-memory router whose every outbound client is pinned to `transport`.
+
+    Yields the router and the one in-process ASGI transport allowed past the mock.
+    """
     adapter_transport = None
     original_init = httpx.AsyncClient.__init__
 
@@ -166,10 +169,8 @@ async def replay_one(fixture, scenario, protocol, stream):
             kwargs["transport"] = transport
         original_init(self, *args, **kwargs)
 
-    limits = fixture["limits"]
     store = SqliteStore(":memory:")
     cr = CapabilityRouter(store=store)
-    billing = fixture["billing"]
     store.upsert_model(
         ModelSpec(
             value=MODEL,
@@ -179,8 +180,8 @@ async def replay_one(fixture, scenario, protocol, stream):
             ctx_k=200,
             cost=1,
             reliability=1,
-            cost_input=billing["usd_per_million_input"],
-            cost_output=billing["usd_per_million_output"],
+            cost_input=usd_in,
+            cost_output=usd_out,
             competence={
                 "general": 0.99,
                 "reasoning": 0.99,
@@ -229,75 +230,83 @@ async def replay_one(fixture, scenario, protocol, stream):
                 )
             )
             adapter_transport = httpx.ASGITransport(app=create_app(cr))
-
-            async def request(body):
-                if protocol == "chat":
-                    payload = chat_payload(body, "replay/supervisor-v1")
-                    payload["stream"] = stream
-                    response = await direct.post(
-                        BASE + "/chat/completions", json=payload
-                    )
-                    return native_reply(response, stream)
-                response = await client.post(
-                    "/v1/responses",
-                    headers={"Authorization": "Bearer synthetic-replay-key"},
-                    json={**body, "stream": stream},
-                )
-                if response.status_code >= 400:
-                    raise ValueError(
-                        f"router HTTP {response.status_code}: {response.text[:300]}"
-                    )
-                if not stream:
-                    return response.json()
-                for line in response.text.splitlines():
-                    if line.startswith("data: "):
-                        event = json.loads(line[6:])
-                        if event.get("type") in (
-                            "response.completed",
-                            "response.failed",
-                            "response.incomplete",
-                        ):
-                            return event["response"]
-                raise ValueError("No terminal Responses event")
-
-            async with AsyncExitStack() as clients:
-                direct = await clients.enter_async_context(
-                    httpx.AsyncClient(transport=transport)
-                )
-                client = await clients.enter_async_context(
-                    httpx.AsyncClient(
-                        transport=adapter_transport, base_url="http://replay-adapter"
-                    )
-                )
-                row = await run_case(
-                    request,
-                    scenario["case"],
-                    max_turns=limits["max_turns"],
-                    max_calls=limits["max_calls"],
-                    request_timeout=limits["request_timeout_s"],
-                )
-            rows = cr.recent_usage("admin", "")
-            row.update(
-                scenario=scenario["name"],
-                protocol=protocol,
-                stream=stream,
-                provider_requests=provider.requests,
-                provider_ledger=provider.ledger,
-                router_usage=[
-                    {
-                        "status": r.status,
-                        "tool_stalled": r.tool_stalled,
-                        "input_tokens": r.prompt_tokens,
-                        "output_tokens": r.completion_tokens,
-                        "cost_usd": r.cost_usd,
-                    }
-                    for r in rows
-                ],
-                health_after=cr.get_model(MODEL).observed_tool_health,
-            )
+            yield cr, adapter_transport
     finally:
         settings.bind_store(previous_store)
         store._conn.close()
+
+
+async def replay_one(fixture, scenario, protocol, stream):
+    provider = ProviderReplay(fixture, scenario)
+    transport = httpx.MockTransport(provider.handle_async)
+    limits, billing = fixture["limits"], fixture["billing"]
+    with offline_router(
+        transport, billing["usd_per_million_input"], billing["usd_per_million_output"]
+    ) as (cr, adapter_transport):
+
+        async def request(body):
+            if protocol == "chat":
+                payload = chat_payload(body, "replay/supervisor-v1")
+                payload["stream"] = stream
+                response = await direct.post(BASE + "/chat/completions", json=payload)
+                return native_reply(response, stream)
+            response = await client.post(
+                "/v1/responses",
+                headers={"Authorization": "Bearer synthetic-replay-key"},
+                json={**body, "stream": stream},
+            )
+            if response.status_code >= 400:
+                raise ValueError(
+                    f"router HTTP {response.status_code}: {response.text[:300]}"
+                )
+            if not stream:
+                return response.json()
+            for line in response.text.splitlines():
+                if line.startswith("data: "):
+                    event = json.loads(line[6:])
+                    if event.get("type") in (
+                        "response.completed",
+                        "response.failed",
+                        "response.incomplete",
+                    ):
+                        return event["response"]
+            raise ValueError("No terminal Responses event")
+
+        async with AsyncExitStack() as clients:
+            direct = await clients.enter_async_context(
+                httpx.AsyncClient(transport=transport)
+            )
+            client = await clients.enter_async_context(
+                httpx.AsyncClient(
+                    transport=adapter_transport, base_url="http://replay-adapter"
+                )
+            )
+            row = await run_case(
+                request,
+                scenario["case"],
+                max_turns=limits["max_turns"],
+                max_calls=limits["max_calls"],
+                request_timeout=limits["request_timeout_s"],
+            )
+        rows = cr.recent_usage("admin", "")
+        row.update(
+            scenario=scenario["name"],
+            protocol=protocol,
+            stream=stream,
+            provider_requests=provider.requests,
+            provider_ledger=provider.ledger,
+            router_usage=[
+                {
+                    "status": r.status,
+                    "tool_stalled": r.tool_stalled,
+                    "input_tokens": r.prompt_tokens,
+                    "output_tokens": r.completion_tokens,
+                    "cost_usd": r.cost_usd,
+                }
+                for r in rows
+            ],
+            health_after=cr.get_model(MODEL).observed_tool_health,
+        )
     # Include all dispatched replies, including adapter rejections and recovery turns.
     known = [entry["usage"] for entry in provider.ledger if entry["usage"] is not None]
     row["synthetic_cost_usd"] = round(

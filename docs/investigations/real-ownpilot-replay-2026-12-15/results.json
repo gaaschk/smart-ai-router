@@ -1,0 +1,392 @@
+{
+  "actual_external_spend_usd": 0,
+  "fixture_sha256": "a20d06539e764f6cdafcee6a52e949ca5aabcd15a30f7166e45c86ec2520a876",
+  "framework": "OwnPilot 0.8.3 (ownpilot-gateway image built 2026-09-12)",
+  "latency": "Provider latency was not captured; only local replay wall time.",
+  "provenance": {
+    "capture_index": 348,
+    "earlier_turns_captured": [
+      13,
+      15,
+      19
+    ],
+    "kind": "real capture, structure-only",
+    "lane": "orchestrator",
+    "messages_rewritten_by_client_between_captures": 3,
+    "redaction": "Every message, tool result, description and argument value is a length placeholder; tool_name argument values and tool parameter schemas are kept. Raw capture never leaves its host."
+  },
+  "results": [
+    {
+      "clean_success": true,
+      "continuation_drift": [],
+      "cost_unavailable_calls": 0,
+      "est_cost_usd_high": 0.00924513,
+      "est_cost_usd_low": 0.00771868,
+      "health_after": 0.0,
+      "local_replay_latency_s": 0.001,
+      "path": "native_chat",
+      "provider_errors": 0,
+      "provider_models": [
+        "replay/supervisor-v1",
+        "replay/supervisor-v1",
+        "replay/supervisor-v1",
+        "replay/supervisor-v1",
+        "replay/supervisor-v1",
+        "replay/supervisor-v1",
+        "replay/supervisor-v1",
+        "replay/supervisor-v1"
+      ],
+      "provider_requests": 8,
+      "router_usage": [],
+      "scenario": "clean",
+      "stream": false,
+      "task_success": true,
+      "tool_calls": 10,
+      "turns": 8,
+      "turns_priced_by_bound": 5,
+      "violations": {}
+    },
+    {
+      "clean_success": true,
+      "continuation_drift": [],
+      "cost_unavailable_calls": 0,
+      "est_cost_usd_high": 0.00924513,
+      "est_cost_usd_low": 0.00771868,
+      "health_after": 0.0,
+      "local_replay_latency_s": 0.001,
+      "path": "native_chat",
+      "provider_errors": 0,
+      "provider_models": [
+        "replay/supervisor-v1",
+        "replay/supervisor-v1",
+        "replay/supervisor-v1",
+        "replay/supervisor-v1",
+        "replay/supervisor-v1",
+        "replay/supervisor-v1",
+        "replay/supervisor-v1",
+        "replay/supervisor-v1"
+      ],
+      "provider_requests": 8,
+      "router_usage": [],
+      "scenario": "clean",
+      "stream": true,
+      "task_success": true,
+      "tool_calls": 10,
+      "turns": 8,
+      "turns_priced_by_bound": 5,
+      "violations": {}
+    },
+    {
+      "clean_success": true,
+      "continuation_drift": [],
+      "cost_unavailable_calls": 0,
+      "est_cost_usd_high": 0.00924513,
+      "est_cost_usd_low": 0.00771868,
+      "health_after": 0.0,
+      "local_replay_latency_s": 0.039,
+      "path": "router_chat",
+      "provider_errors": 0,
+      "provider_models": [
+        "replay/fallback-v1",
+        "replay/fallback-v1",
+        "replay/fallback-v1",
+        "replay/fallback-v1",
+        "replay/fallback-v1",
+        "replay/fallback-v1",
+        "replay/fallback-v1",
+        "replay/fallback-v1"
+      ],
+      "provider_requests": 8,
+      "router_usage": [
+        {
+          "status": 200,
+          "tool_stalled": false
+        },
+        {
+          "status": 200,
+          "tool_stalled": false
+        },
+        {
+          "status": 200,
+          "tool_stalled": false
+        },
+        {
+          "status": 200,
+          "tool_stalled": false
+        },
+        {
+          "status": 200,
+          "tool_stalled": false
+        },
+        {
+          "status": 200,
+          "tool_stalled": false
+        },
+        {
+          "status": 200,
+          "tool_stalled": false
+        },
+        {
+          "status": 200,
+          "tool_stalled": false
+        }
+      ],
+      "scenario": "clean",
+      "stream": false,
+      "task_success": true,
+      "tool_calls": 10,
+      "turns": 8,
+      "turns_priced_by_bound": 5,
+      "violations": {}
+    },
+    {
+      "clean_success": true,
+      "continuation_drift": [],
+      "cost_unavailable_calls": 0,
+      "est_cost_usd_high": 0.00924513,
+      "est_cost_usd_low": 0.00771868,
+      "health_after": 1.0,
+      "local_replay_latency_s": 0.033,
+      "path": "router_chat",
+      "provider_errors": 0,
+      "provider_models": [
+        "replay/supervisor-v1",
+        "replay/supervisor-v1",
+        "replay/supervisor-v1",
+        "replay/supervisor-v1",
+        "replay/supervisor-v1",
+        "replay/supervisor-v1",
+        "replay/supervisor-v1",
+        "replay/supervisor-v1"
+      ],
+      "provider_requests": 8,
+      "router_usage": [
+        {
+          "status": 200,
+          "tool_stalled": false
+        },
+        {
+          "status": 200,
+          "tool_stalled": false
+        },
+        {
+          "status": 200,
+          "tool_stalled": false
+        },
+        {
+          "status": 200,
+          "tool_stalled": false
+        },
+        {
+          "status": 200,
+          "tool_stalled": false
+        },
+        {
+          "status": 200,
+          "tool_stalled": false
+        },
+        {
+          "status": 200,
+          "tool_stalled": false
+        },
+        {
+          "status": 200,
+          "tool_stalled": false
+        }
+      ],
+      "scenario": "clean",
+      "stream": true,
+      "task_success": true,
+      "tool_calls": 10,
+      "turns": 8,
+      "turns_priced_by_bound": 5,
+      "violations": {}
+    },
+    {
+      "clean_success": false,
+      "continuation_drift": [],
+      "cost_unavailable_calls": 1,
+      "error": "ValueError: HTTP 502: {\"error\":{\"message\":\"replay 502\"}}",
+      "est_cost_usd_high": 0.00092208,
+      "est_cost_usd_low": 0.0004792,
+      "health_after": 0.0,
+      "local_replay_latency_s": 0.001,
+      "path": "native_chat",
+      "provider_errors": 1,
+      "provider_models": [
+        "replay/supervisor-v1",
+        "replay/supervisor-v1",
+        "replay/supervisor-v1",
+        "replay/supervisor-v1"
+      ],
+      "provider_requests": 4,
+      "router_usage": [],
+      "scenario": "provider_502_once_at_turn_3",
+      "stream": false,
+      "task_success": false,
+      "tool_calls": 6,
+      "turns": 4,
+      "turns_priced_by_bound": 3,
+      "violations": {}
+    },
+    {
+      "clean_success": false,
+      "continuation_drift": [],
+      "cost_unavailable_calls": 1,
+      "error": "ValueError: HTTP 502: {\"error\":{\"message\":\"replay 502\"}}",
+      "est_cost_usd_high": 0.00092208,
+      "est_cost_usd_low": 0.0004792,
+      "health_after": 0.0,
+      "local_replay_latency_s": 0.001,
+      "path": "native_chat",
+      "provider_errors": 1,
+      "provider_models": [
+        "replay/supervisor-v1",
+        "replay/supervisor-v1",
+        "replay/supervisor-v1",
+        "replay/supervisor-v1"
+      ],
+      "provider_requests": 4,
+      "router_usage": [],
+      "scenario": "provider_502_once_at_turn_3",
+      "stream": true,
+      "task_success": false,
+      "tool_calls": 6,
+      "turns": 4,
+      "turns_priced_by_bound": 3,
+      "violations": {}
+    },
+    {
+      "clean_success": false,
+      "continuation_drift": [],
+      "cost_unavailable_calls": 1,
+      "est_cost_usd_high": 0.00924513,
+      "est_cost_usd_low": 0.00771868,
+      "health_after": 1.0,
+      "local_replay_latency_s": 0.029,
+      "path": "router_chat",
+      "provider_errors": 1,
+      "provider_models": [
+        "replay/fallback-v1",
+        "replay/fallback-v1",
+        "replay/fallback-v1",
+        "replay/fallback-v1",
+        "replay/supervisor-v1",
+        "replay/fallback-v1",
+        "replay/fallback-v1",
+        "replay/fallback-v1",
+        "replay/fallback-v1"
+      ],
+      "provider_requests": 9,
+      "router_usage": [
+        {
+          "status": 200,
+          "tool_stalled": false
+        },
+        {
+          "status": 200,
+          "tool_stalled": false
+        },
+        {
+          "status": 200,
+          "tool_stalled": false
+        },
+        {
+          "status": 200,
+          "tool_stalled": false
+        },
+        {
+          "status": 200,
+          "tool_stalled": false
+        },
+        {
+          "status": 200,
+          "tool_stalled": false
+        },
+        {
+          "status": 200,
+          "tool_stalled": false
+        },
+        {
+          "status": 200,
+          "tool_stalled": false
+        }
+      ],
+      "scenario": "provider_502_once_at_turn_3",
+      "stream": false,
+      "task_success": true,
+      "tool_calls": 10,
+      "turns": 8,
+      "turns_priced_by_bound": 5,
+      "violations": {}
+    },
+    {
+      "clean_success": false,
+      "continuation_drift": [],
+      "cost_unavailable_calls": 1,
+      "est_cost_usd_high": 0.00924513,
+      "est_cost_usd_low": 0.00771868,
+      "health_after": 1.0,
+      "local_replay_latency_s": 0.034,
+      "path": "router_chat",
+      "provider_errors": 1,
+      "provider_models": [
+        "replay/supervisor-v1",
+        "replay/supervisor-v1",
+        "replay/supervisor-v1",
+        "replay/supervisor-v1",
+        "replay/fallback-v1",
+        "replay/supervisor-v1",
+        "replay/supervisor-v1",
+        "replay/supervisor-v1",
+        "replay/supervisor-v1"
+      ],
+      "provider_requests": 9,
+      "router_usage": [
+        {
+          "status": 200,
+          "tool_stalled": false
+        },
+        {
+          "status": 200,
+          "tool_stalled": false
+        },
+        {
+          "status": 200,
+          "tool_stalled": false
+        },
+        {
+          "status": 502,
+          "tool_stalled": false
+        },
+        {
+          "status": 200,
+          "tool_stalled": false
+        },
+        {
+          "status": 200,
+          "tool_stalled": false
+        },
+        {
+          "status": 200,
+          "tool_stalled": false
+        },
+        {
+          "status": 200,
+          "tool_stalled": false
+        },
+        {
+          "status": 200,
+          "tool_stalled": false
+        }
+      ],
+      "scenario": "provider_502_once_at_turn_3",
+      "stream": true,
+      "task_success": true,
+      "tool_calls": 10,
+      "turns": 8,
+      "turns_priced_by_bound": 5,
+      "violations": {}
+    }
+  ]
+}
