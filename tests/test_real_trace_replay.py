@@ -3,15 +3,15 @@
 import asyncio
 import json
 import re
+import runpy
 import socket
-import subprocess
 import sys
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
-from scripts.replay_real_trace import FIXTURE, replay
+from scripts.replay_real_trace import FIXTURE, main, replay
 
 ROOT = Path(__file__).resolve().parents[1]
 PLACEHOLDER = re.compile(
@@ -56,7 +56,7 @@ def test_fixture_holds_no_captured_text():
             assert PLACEHOLDER.match(value), (key, value[:40])
 
 
-def test_sanitizer_redacts_a_capture(tmp_path):
+def test_sanitizer_redacts_a_capture(tmp_path, capsys):
     secret = "my bank PIN is 4321 at 1 Main St"
     capture = {
         "lane": "orchestrator",
@@ -103,18 +103,11 @@ def test_sanitizer_redacts_a_capture(tmp_path):
     }
     path = tmp_path / "c.jsonl"
     path.write_text(json.dumps(capture) + "\n")
-    out = subprocess.run(
-        [
-            sys.executable,
-            str(ROOT / "scripts/sanitize_capture_trace.py"),
-            "--index",
-            "0",
-            str(path),
-        ],
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout
+    # In-process rather than a subprocess, so coverage sees the script.
+    script = str(ROOT / "scripts/sanitize_capture_trace.py")
+    with patch.object(sys, "argv", [script, "--index", "0", str(path)]):
+        runpy.run_path(script, run_name="__main__")
+    out = capsys.readouterr().out
     assert "PIN" not in out and "4321" not in out and "Main" not in out
     fixture = json.loads(out)
     call = fixture["turns"][0]["calls"][0]
@@ -147,3 +140,10 @@ def test_router_failover_is_eventual_not_clean_success(results):
         assert row["provider_requests"] == 9 and row["provider_errors"] == 1
         assert row["cost_unavailable_calls"] == 1
         assert len(set(row["provider_models"])) == 2  # failed over to the other model
+
+
+def test_cli_writes_the_results_file(tmp_path):
+    out = tmp_path / "results.json"
+    with patch.object(sys, "argv", ["replay_real_trace", "--output", str(out)]):
+        main()
+    assert json.loads(out.read_text())["fixture_sha256"]

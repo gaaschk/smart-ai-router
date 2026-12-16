@@ -174,6 +174,19 @@ def test_failed_over_request_is_one_usage_row(monkeypatch, stream, failure):
     assert len(_failures(c)) == 1
 
 
+def test_unreachable_with_no_failover_left_is_still_logged(monkeypatch):
+    monkeypatch.setenv("SMART_ROUTER_FAILOVER_ATTEMPTS", "0")
+    c = _client(monkeypatch)
+
+    def down(self, method, url, **kw):
+        raise httpx.ConnectError("down")
+
+    monkeypatch.setattr(httpx.AsyncClient, "stream", down)
+    assert b'"error"' in _chat(c, stream=True).content
+    (row,) = c.store.recent_usage("", "1970-01-01")
+    assert row.status == 502
+
+
 def test_a_model_that_keeps_failing_sits_out(monkeypatch):
     c = _client(monkeypatch)
     _chat(c, stream=False)
