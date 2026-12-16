@@ -145,6 +145,35 @@ def test_streamed_request_fails_over_before_any_reply_byte(monkeypatch):
     assert len(_failures(c)) == 1
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("failure", ["refused", "unreachable"])
+def test_failed_over_request_is_one_usage_row(monkeypatch, stream, failure):
+    """Usage rows count requests (rate limits read them); the failed attempt
+    belongs to model_failures only."""
+    c = _client(monkeypatch)
+    if failure == "unreachable":
+        real_post, real_stream = httpx.AsyncClient.post, httpx.AsyncClient.stream
+
+        def _down(kw):
+            if "cheap" in kw["json"]["model"]:
+                raise httpx.ConnectError("down")
+
+        async def post(self, url, **kw):
+            _down(kw)
+            return await real_post(self, url, **kw)
+
+        def stream_(self, method, url, **kw):
+            _down(kw)
+            return real_stream(self, method, url, **kw)
+
+        monkeypatch.setattr(httpx.AsyncClient, "post", post)
+        monkeypatch.setattr(httpx.AsyncClient, "stream", stream_)
+    assert _chat(c, stream=stream).status_code == 200
+    (row,) = c.store.recent_usage("", "1970-01-01")
+    assert (row.status, row.routed_model) == (200, "openrouter/dear-coder")
+    assert len(_failures(c)) == 1
+
+
 def test_a_model_that_keeps_failing_sits_out(monkeypatch):
     c = _client(monkeypatch)
     _chat(c, stream=False)

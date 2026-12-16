@@ -39,7 +39,7 @@ Cost is an estimate: tokens are characters ÷ 4. Each turn uses its captured mod
 | clean | router_chat | yes | yes | 8 | 8 × 200, no stalls | 0.0077–0.0092 |
 | 502 at turn 3 | native_chat | no (HTTP 502) | no | 4 | none | 0.0005–0.0009 so far, 1 call cost unknown |
 | 502 at turn 3 | router_chat, non-stream | yes, eventual | no | 9 | 8 × 200 | 0.0077–0.0092, plus 1 call cost unknown |
-| 502 at turn 3 | router_chat, stream | yes, eventual | no | 9 | 8 × 200 + 1 × 502 | 0.0077–0.0092, plus 1 call cost unknown |
+| 502 at turn 3 | router_chat, stream | yes, eventual | no | 9 | 8 × 200 | 0.0077–0.0092, plus 1 call cost unknown |
 
 Streaming and non-streaming agree on every task result. Full per-run data, including provider models and router health, is in `results.json`.
 
@@ -47,7 +47,7 @@ Streaming and non-streaming agree on every task result. Full per-run data, inclu
 
 1. **The router carries a real 8-turn OwnPilot loop without changing it.** Continuation drift is zero: every provider request held exactly the messages, tool-call ids and tool results the client sent. Tool calls pass through intact, both streamed and not. All 8 usage rows are 200 and none is marked `tool_stalled`, so #151's false-stall fix holds on real traffic shape, including the 12.7k-character final turn.
 2. **Router failover turns a provider error into eventual success.** The router retried on the other catalog model and the workflow completed. A client with no router fails the task at the same point. That recovery costs one extra provider request, whose cost is unknown because the provider returned no usage.
-3. **Usage accounting for a failed-over request differs by mode.** Streaming logs the failed attempt as its own 502 row (9 rows for 8 client requests); non-streaming logs only the successful attempt (8 rows). One of the two is wrong for usage-based reporting and health. This is recorded here and not changed in this PR.
+3. **One usage row per client request, streamed or not.** The first run of this replay showed streaming also logging the failed-over attempt as its own 502 row (9 rows for 8 requests), which counted against request quotas. That is fixed: the failed attempt is recorded in `model_failures` only, and both modes log 8 rows.
 4. **Real-trace estimated cost is about $0.008–0.009 per conversation.** About 60–70% of it is the last turn, whose prompt carries ~80k estimated tokens of accumulated tool results.
 
 These are protocol and attribution results for one real workload. They do not grade any model, and they do not justify a routing-policy change (the #153 gate).

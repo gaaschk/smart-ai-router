@@ -23,7 +23,7 @@
       "est_cost_usd_high": 0.00924513,
       "est_cost_usd_low": 0.00771868,
       "health_after": 0.0,
-      "local_replay_latency_s": 0.001,
+      "local_replay_latency_s": 0.002,
       "path": "native_chat",
       "provider_errors": 0,
       "provider_models": [
@@ -53,7 +53,7 @@
       "est_cost_usd_high": 0.00924513,
       "est_cost_usd_low": 0.00771868,
       "health_after": 0.0,
-      "local_replay_latency_s": 0.001,
+      "local_replay_latency_s": 0.002,
       "path": "native_chat",
       "provider_errors": 0,
       "provider_models": [
@@ -83,7 +83,7 @@
       "est_cost_usd_high": 0.00924513,
       "est_cost_usd_low": 0.00771868,
       "health_after": 0.0,
-      "local_replay_latency_s": 0.039,
+      "local_replay_latency_s": 0.038,
       "path": "router_chat",
       "provider_errors": 0,
       "provider_models": [
@@ -146,7 +146,7 @@
       "est_cost_usd_high": 0.00924513,
       "est_cost_usd_low": 0.00771868,
       "health_after": 1.0,
-      "local_replay_latency_s": 0.033,
+      "local_replay_latency_s": 0.031,
       "path": "router_chat",
       "provider_errors": 0,
       "provider_models": [
@@ -263,7 +263,7 @@
       "est_cost_usd_high": 0.00924513,
       "est_cost_usd_low": 0.00771868,
       "health_after": 1.0,
-      "local_replay_latency_s": 0.029,
+      "local_replay_latency_s": 0.027,
       "path": "router_chat",
       "provider_errors": 1,
       "provider_models": [
@@ -327,7 +327,7 @@
       "est_cost_usd_high": 0.00924513,
       "est_cost_usd_low": 0.00771868,
       "health_after": 1.0,
-      "local_replay_latency_s": 0.034,
+      "local_replay_latency_s": 0.031,
       "path": "router_chat",
       "provider_errors": 1,
       "provider_models": [
@@ -353,10 +353,6 @@
         },
         {
           "status": 200,
-          "tool_stalled": false
-        },
-        {
-          "status": 502,
           "tool_stalled": false
         },
         {
