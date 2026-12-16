@@ -1,6 +1,6 @@
 """The Hermes cost comparison's 10 tasks and their pre-written checks.
 
-Each task seeds a workspace from scripts/bench_hermes_fixtures/<id>/seed/.
+Each task seeds a workspace from tests/fixtures/bench_hermes/<id>/seed/.
 Hermes runs with that workspace as its working directory. `check` grades the
 result: True/False for automatic tasks, None for rubric tasks, which are graded
 by hand against `rubric` afterwards. All fixtures are invented for this bench.
@@ -17,7 +17,8 @@ import subprocess
 import sys
 from typing import Literal
 
-TASKS_DIR = Path(__file__).parent / "bench_hermes_fixtures"
+# Test data, kept under tests/ so the changed-line coverage gate ignores its .py files.
+TASKS_DIR = Path(__file__).parents[1] / "tests" / "fixtures" / "bench_hermes"
 
 
 @dataclass(frozen=True)

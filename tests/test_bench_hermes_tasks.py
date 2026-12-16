@@ -66,7 +66,7 @@ def test_rubric_tasks_return_none(task, tmp_path):
 def test_fixtures_hold_no_private_text():
     banned = ("kevin", "gaasch", "@gmail")
     key = re.compile(r"sk-(smart|or|ant|proj)-[a-z0-9]")
-    repo = TASKS_DIR.parents[1]
+    repo = TASKS_DIR.parents[2]
     published = [
         *TASKS_DIR.rglob("*"),
         repo / "scripts" / "bench_hermes.py",
