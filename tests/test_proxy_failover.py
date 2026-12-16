@@ -174,17 +174,33 @@ def test_failed_over_request_is_one_usage_row(monkeypatch, stream, failure):
     assert len(_failures(c)) == 1
 
 
-def test_unreachable_with_no_failover_left_is_still_logged(monkeypatch):
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("failure,status", [("refused", 403), ("unreachable", 502)])
+def test_a_request_that_got_no_reply_is_one_free_usage_row(
+    monkeypatch, stream, failure, status
+):
+    """It counts as a request, but no tokens or cost: nothing was answered."""
     monkeypatch.setenv("SMART_ROUTER_FAILOVER_ATTEMPTS", "0")
     c = _client(monkeypatch)
+    if failure == "unreachable":
 
-    def down(self, method, url, **kw):
-        raise httpx.ConnectError("down")
+        async def post(self, url, **kw):
+            raise httpx.ConnectError("down")
 
-    monkeypatch.setattr(httpx.AsyncClient, "stream", down)
-    assert b'"error"' in _chat(c, stream=True).content
+        def stream_(self, method, url, **kw):
+            raise httpx.ConnectError("down")
+
+        monkeypatch.setattr(httpx.AsyncClient, "post", post)
+        monkeypatch.setattr(httpx.AsyncClient, "stream", stream_)
+    r = _chat(c, stream=stream)
+    assert b'"error"' in r.content if stream else r.status_code == status
     (row,) = c.store.recent_usage("", "1970-01-01")
-    assert row.status == 502
+    assert (row.status, row.prompt_tokens, row.completion_tokens, row.cost_usd) == (
+        status,
+        0,
+        0,
+        0.0,
+    )
 
 
 def test_a_model_that_keeps_failing_sits_out(monkeypatch):

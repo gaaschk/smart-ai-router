@@ -512,9 +512,9 @@ def test_concurrent_recovery_rejection_does_not_fail_model(
     assert c.store.recent_model_failures("1970-01-01") == []
     rows = c.store.recent_usage("", "1970-01-01")
     # Agent accounting has its own kind and is excluded by recent_usage.
-    expected = 0 if stream == "agent" else (2 if stream or backup else 1)
-    assert len(rows) == expected
-    if stream is True and not backup:
+    # One row per request, the rejected one included.
+    assert len(rows) == (0 if stream == "agent" else 2)
+    if stream != "agent" and not backup:
         rejected = [row for row in rows if row.status == 503]
         assert len(rejected) == 1
         assert rejected[0].prompt_tokens == rejected[0].completion_tokens == 0

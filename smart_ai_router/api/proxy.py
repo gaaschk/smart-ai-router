@@ -2221,6 +2221,8 @@ async def chat_completions(request: Request):
 
     tried: set[str] = set()
 
+    no_tokens = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+
     def _observe_answer() -> None:
         """Remember who answered this turn, so the next one can judge it.
 
@@ -2453,18 +2455,17 @@ async def chat_completions(request: Request):
             drained = False  # the reply arrived whole (see capture below)
             attempt_started = 0.0
 
-            def _record(status: int, *, attempted: bool = True) -> None:
+            def _record(status: int) -> None:
                 nonlocal logged
                 if logged:
                     return
                 logged = True
+                # An error before any reply byte consumed nothing: the row
+                # counts the request, with no tokens or cost.
                 usage, estimated = (
-                    scanner.resolve(messages)
-                    if attempted
-                    else (
-                        {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
-                        False,
-                    )
+                    (no_tokens, False)
+                    if status >= 400 and not sent
+                    else scanner.resolve(messages)
                 )
                 _log_usage(
                     cr,
@@ -2581,7 +2582,7 @@ async def chat_completions(request: Request):
                     except CircuitUnavailable as exc:
                         if not sent and _fail_over(503, str(exc), attempted=False):
                             continue
-                        _record(503, attempted=False)
+                        _record(503)
                         trace_event(request, "stream_error", status=503)
                         yield _sse_error(str(exc), 503)
                         return
@@ -2607,6 +2608,22 @@ async def chat_completions(request: Request):
             headers=routing_headers,
         )
     else:
+
+        def _record_failure(status: int) -> None:
+            """The one usage row for a request no model answered."""
+            _log_usage(
+                cr,
+                request,
+                routed_model=routed_model,
+                domain=domain,
+                complexity=complexity,
+                usage=no_tokens,
+                status=status,
+                profile=profile,
+                classifier=classifier_used,
+                started=dispatch_started,
+            )
+
         while True:
             attempt_started = time.monotonic()
             async with httpx.AsyncClient(timeout=_timeout) as client:
@@ -2619,10 +2636,12 @@ async def chat_completions(request: Request):
                 except CircuitUnavailable as exc:
                     if _fail_over(503, str(exc), attempted=False):
                         continue
+                    _record_failure(503)
                     raise HTTPException(status_code=503, detail=str(exc)) from exc
                 except httpx.RequestError as exc:
                     if _fail_over(502, f"Provider unreachable: {exc}"):
                         continue
+                    _record_failure(502)
                     raise HTTPException(
                         status_code=502, detail=f"Provider unreachable: {exc}"
                     )
@@ -2639,6 +2658,7 @@ async def chat_completions(request: Request):
                     retry_after=_retry_after_header(resp),
                 ):
                     continue
+                _record_failure(resp.status_code)
                 raise HTTPException(status_code=resp.status_code, detail=resp.text)
             break
 
