@@ -1,0 +1,12 @@
+{
+  "jobs": [
+    {
+      "id": "j1",
+      "prompt": "Renew the bench domain",
+      "schedule": {
+        "kind": "once",
+        "run_at": "2027-01-05T09:30:00-05:00"
+      }
+    }
+  ]
+}
