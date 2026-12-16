@@ -1,0 +1,351 @@
+{
+ "fixture_version": 1,
+ "prefix": [
+  {
+   "content": "[system redacted: 10066 chars]",
+   "role": "system"
+  },
+  {
+   "content": "[user redacted: 2585 chars]",
+   "role": "user"
+  }
+ ],
+ "prices": {
+  "openrouter/deepseek/deepseek-v4-flash-0731": {
+   "usd_per_million_input": 0.06,
+   "usd_per_million_output": 0.18
+  },
+  "openrouter/qwen/qwen3.7-flash": {
+   "usd_per_million_input": 0.03,
+   "usd_per_million_output": 0.13
+  }
+ },
+ "provenance": {
+  "capture_index": 348,
+  "earlier_turns_captured": [
+   13,
+   15,
+   19
+  ],
+  "kind": "real capture, structure-only",
+  "lane": "orchestrator",
+  "messages_rewritten_by_client_between_captures": 3,
+  "redaction": "Every message, tool result, description and argument value is a length placeholder; tool_name argument values and tool parameter schemas are kept. Raw capture never leaves its host."
+ },
+ "tools": [
+  {
+   "function": {
+    "description": "[description redacted: 397 chars]",
+    "name": "search_tools",
+    "parameters": {
+     "properties": {
+      "category": {
+       "description": "[description redacted: 57 chars]",
+       "type": "string"
+      },
+      "include_params": {
+       "description": "[description redacted: 61 chars]",
+       "type": "boolean"
+      },
+      "limit": {
+       "description": "[description redacted: 79 chars]",
+       "type": "number"
+      },
+      "mode": {
+       "description": "[description redacted: 200 chars]",
+       "enum": [
+        "keyword",
+        "semantic",
+        "hybrid"
+       ],
+       "type": "string"
+      },
+      "query": {
+       "description": "[description redacted: 117 chars]",
+       "type": "string"
+      }
+     },
+     "required": [
+      "query"
+     ],
+     "type": "object"
+    }
+   },
+   "type": "function"
+  },
+  {
+   "function": {
+    "description": "[description redacted: 91 chars]",
+    "name": "get_tool_help",
+    "parameters": {
+     "properties": {
+      "tool_name": {
+       "description": "[description redacted: 63 chars]",
+       "type": "string"
+      },
+      "tool_names": {
+       "description": "[description redacted: 75 chars]",
+       "items": {
+        "type": "string"
+       },
+       "type": "array"
+      }
+     },
+     "type": "object"
+    }
+   },
+   "type": "function"
+  },
+  {
+   "function": {
+    "description": "[description redacted: 183 chars]",
+    "name": "use_tool",
+    "parameters": {
+     "properties": {
+      "arguments": {
+       "description": "[description redacted: 53 chars]",
+       "type": "object"
+      },
+      "tool_name": {
+       "description": "[description redacted: 126 chars]",
+       "type": "string"
+      }
+     },
+     "required": [
+      "tool_name",
+      "arguments"
+     ],
+     "type": "object"
+    }
+   },
+   "type": "function"
+  },
+  {
+   "function": {
+    "description": "[description redacted: 74 chars]",
+    "name": "batch_use_tool",
+    "parameters": {
+     "properties": {
+      "calls": {
+       "description": "[description redacted: 42 chars]",
+       "items": {
+        "properties": {
+         "arguments": {
+          "description": "[description redacted: 23 chars]",
+          "type": "object"
+         },
+         "tool_name": {
+          "description": "[description redacted: 58 chars]",
+          "type": "string"
+         }
+        },
+        "required": [
+         "tool_name",
+         "arguments"
+        ],
+        "type": "object"
+       },
+       "type": "array"
+      }
+     },
+     "required": [
+      "calls"
+     ],
+     "type": "object"
+    }
+   },
+   "type": "function"
+  }
+ ],
+ "turns": [
+  {
+   "calls": [
+    {
+     "function": {
+      "arguments": "{\"query\": \"<str:29>\"}",
+      "name": "search_tools"
+     },
+     "id": "call_cd08e071d5254b33bf1b2cce",
+     "type": "function"
+    },
+    {
+     "function": {
+      "arguments": "{\"query\": \"<str:25>\"}",
+      "name": "search_tools"
+     },
+     "id": "call_86bfd1050d7b4802b22b0df1",
+     "type": "function"
+    }
+   ],
+   "est_completion_tokens": 50,
+   "est_prompt_tokens": 4025,
+   "results": [
+    {
+     "content": "[tool result redacted: 375 chars]",
+     "tool_call_id": "call_cd08e071d5254b33bf1b2cce"
+    },
+    {
+     "content": "[tool result redacted: 371 chars]",
+     "tool_call_id": "call_86bfd1050d7b4802b22b0df1"
+    }
+   ],
+   "routed_model": null
+  },
+  {
+   "calls": [
+    {
+     "function": {
+      "arguments": "{\"query\": \"<str:3>\"}",
+      "name": "search_tools"
+     },
+     "id": "call_ca545deed8734f40ba045433",
+     "type": "function"
+    },
+    {
+     "function": {
+      "arguments": "{\"query\": \"<str:4>\"}",
+      "name": "search_tools"
+     },
+     "id": "call_d7114a7ee52b4751a8d5f0f8",
+     "type": "function"
+    },
+    {
+     "function": {
+      "arguments": "{\"limit\": 0, \"query\": \"<str:3>\"}",
+      "name": "search_tools"
+     },
+     "id": "call_9228664d4e4f482b9839ea90",
+     "type": "function"
+    }
+   ],
+   "est_completion_tokens": 29,
+   "est_prompt_tokens": 4277,
+   "results": [
+    {
+     "content": "[tool result redacted: 2015 chars]",
+     "tool_call_id": "call_ca545deed8734f40ba045433"
+    },
+    {
+     "content": "[tool result redacted: 930 chars]",
+     "tool_call_id": "call_d7114a7ee52b4751a8d5f0f8"
+    },
+    {
+     "content": "[tool result redacted: 2015 chars]",
+     "tool_call_id": "call_9228664d4e4f482b9839ea90"
+    }
+   ],
+   "routed_model": null
+  },
+  {
+   "calls": [
+    {
+     "function": {
+      "arguments": "{\"calls\": [{\"arguments\": {\"headers\": {\"Accept\": \"<str:27>\", \"User-Agent\": \"<str:8>\"}, \"url\": \"<str:52>\"}, \"tool_name\": \"core.http_request\"}, {\"arguments\": {\"headers\": {\"Accept\": \"<str:27>\", \"User-Agent\": \"<str:8>\"}, \"url\": \"<str:80>\"}, \"tool_name\": \"core.http_request\"}, {\"arguments\": {\"headers\": {\"Accept\": \"<str:27>\", \"User-Agent\": \"<str:8>\"}, \"url\": \"<str:72>\"}, \"tool_name\": \"core.http_request\"}, {\"arguments\": {\"headers\": {\"Accept\": \"<str:27>\", \"User-Agent\": \"<str:8>\"}, \"url\": \"<str:81>\"}, \"tool_name\": \"core.http_request\"}, {\"arguments\": {\"headers\": {\"Accept\": \"<str:27>\", \"User-Agent\": \"<str:8>\"}, \"url\": \"<str:62>\"}, \"tool_name\": \"core.http_request\"}, {\"arguments\": {\"headers\": {\"Accept\": \"<str:27>\", \"User-Agent\": \"<str:8>\"}, \"url\": \"<str:77>\"}, \"tool_name\": \"core.http_request\"}, {\"arguments\": {\"headers\": {\"Accept\": \"<str:27>\", \"User-Agent\": \"<str:8>\"}, \"url\": \"<str:62>\"}, \"tool_name\": \"core.http_request\"}]}",
+      "name": "batch_use_tool"
+     },
+     "id": "call_bdbe33c3dff94a5cac6354a8",
+     "type": "function"
+    }
+   ],
+   "est_completion_tokens": 375,
+   "est_prompt_tokens": 5704,
+   "results": [
+    {
+     "content": "[tool result redacted: 2015 chars]",
+     "tool_call_id": "call_bdbe33c3dff94a5cac6354a8"
+    }
+   ],
+   "routed_model": null
+  },
+  {
+   "calls": [
+    {
+     "function": {
+      "arguments": "{\"calls\": [{\"arguments\": {\"headers\": {\"Accept\": \"<str:27>\", \"User-Agent\": \"<str:8>\"}, \"url\": \"<str:72>\"}, \"tool_name\": \"core.http_request\"}, {\"arguments\": {\"headers\": {\"Accept\": \"<str:27>\", \"User-Agent\": \"<str:8>\"}, \"url\": \"<str:82>\"}, \"tool_name\": \"core.http_request\"}, {\"arguments\": {\"headers\": {\"Accept\": \"<str:27>\", \"User-Agent\": \"<str:8>\"}, \"url\": \"<str:62>\"}, \"tool_name\": \"core.http_request\"}, {\"arguments\": {\"headers\": {\"Accept\": \"<str:27>\", \"User-Agent\": \"<str:8>\"}, \"url\": \"<str:77>\"}, \"tool_name\": \"core.http_request\"}, {\"arguments\": {\"headers\": {\"Accept\": \"<str:27>\", \"User-Agent\": \"<str:8>\"}, \"url\": \"<str:62>\"}, \"tool_name\": \"core.http_request\"}, {\"arguments\": {\"headers\": {\"Accept\": \"<str:27>\", \"User-Agent\": \"<str:8>\"}, \"url\": \"<str:81>\"}, \"tool_name\": \"core.http_request\"}]}",
+      "name": "batch_use_tool"
+     },
+     "id": "call_608e4c2552e0430baf77b7f3",
+     "type": "function"
+    }
+   ],
+   "est_completion_tokens": 351,
+   "est_prompt_tokens": 6634,
+   "results": [
+    {
+     "content": "[tool result redacted: 2015 chars]",
+     "tool_call_id": "call_608e4c2552e0430baf77b7f3"
+    }
+   ],
+   "routed_model": null
+  },
+  {
+   "calls": [
+    {
+     "function": {
+      "arguments": "{\"query\": \"<str:26>\"}",
+      "name": "search_tools"
+     },
+     "id": "call_0f6b146727ff427bb7396038",
+     "type": "function"
+    }
+   ],
+   "est_completion_tokens": 30,
+   "est_prompt_tokens": 7535,
+   "results": [
+    {
+     "content": "[tool result redacted: 372 chars]",
+     "tool_call_id": "call_0f6b146727ff427bb7396038"
+    }
+   ],
+   "routed_model": "openrouter/qwen/qwen3.7-flash"
+  },
+  {
+   "calls": [
+    {
+     "function": {
+      "arguments": "{\"calls\": [{\"arguments\": {\"headers\": {\"Accept\": \"<str:27>\", \"User-Agent\": \"<str:8>\"}, \"url\": \"<str:71>\"}, \"tool_name\": \"core.http_request\"}, {\"arguments\": {\"headers\": {\"Accept\": \"<str:27>\", \"User-Agent\": \"<str:8>\"}, \"url\": \"<str:76>\"}, \"tool_name\": \"core.http_request\"}, {\"arguments\": {\"headers\": {\"Accept\": \"<str:27>\", \"User-Agent\": \"<str:8>\"}, \"url\": \"<str:79>\"}, \"tool_name\": \"core.http_request\"}, {\"arguments\": {\"headers\": {\"Accept\": \"<str:27>\", \"User-Agent\": \"<str:8>\"}, \"url\": \"<str:77>\"}, \"tool_name\": \"core.http_request\"}]}",
+      "name": "batch_use_tool"
+     },
+     "id": "call_11ebf71773594c25b2df5ae4",
+     "type": "function"
+    }
+   ],
+   "est_completion_tokens": 233,
+   "est_prompt_tokens": 7666,
+   "results": [
+    {
+     "content": "[tool result redacted: 77535 chars]",
+     "tool_call_id": "call_11ebf71773594c25b2df5ae4"
+    }
+   ],
+   "routed_model": "openrouter/deepseek/deepseek-v4-flash-0731"
+  },
+  {
+   "calls": [
+    {
+     "function": {
+      "arguments": "{\"calls\": [{\"arguments\": {\"headers\": {\"Accept\": \"<str:27>\", \"User-Agent\": \"<str:8>\"}, \"url\": \"<str:81>\"}, \"tool_name\": \"core.http_request\"}, {\"arguments\": {\"headers\": {\"Accept\": \"<str:27>\", \"User-Agent\": \"<str:8>\"}, \"url\": \"<str:82>\"}, \"tool_name\": \"core.http_request\"}, {\"arguments\": {\"headers\": {\"Accept\": \"<str:27>\", \"User-Agent\": \"<str:8>\"}, \"url\": \"<str:72>\"}, \"tool_name\": \"core.http_request\"}, {\"arguments\": {\"headers\": {\"Accept\": \"<str:27>\", \"User-Agent\": \"<str:8>\"}, \"url\": \"<str:88>\"}, \"tool_name\": \"core.http_request\"}, {\"arguments\": {\"headers\": {\"Accept\": \"<str:27>\", \"User-Agent\": \"<str:8>\"}, \"url\": \"<str:91>\"}, \"tool_name\": \"core.http_request\"}]}",
+      "name": "batch_use_tool"
+     },
+     "id": "call_5a65084444dc4c62a48f5b49",
+     "type": "function"
+    }
+   ],
+   "est_completion_tokens": 306,
+   "est_prompt_tokens": 28390,
+   "results": [
+    {
+     "content": "[tool result redacted: 192015 chars]",
+     "tool_call_id": "call_5a65084444dc4c62a48f5b49"
+    }
+   ],
+   "routed_model": null
+  },
+  {
+   "est_completion_tokens": 3192,
+   "est_prompt_tokens": 79949,
+   "routed_model": "openrouter/deepseek/deepseek-v4-flash-0731",
+   "text": "[final answer redacted: 12765 chars]"
+  }
+ ]
+}

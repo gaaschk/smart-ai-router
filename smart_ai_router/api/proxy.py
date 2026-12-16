@@ -2526,17 +2526,17 @@ async def chat_completions(request: Request):
                                 if resp.status_code >= 400:
                                     error = await resp.aread()
                                     detail = error.decode(errors="replace")
-                                    # Record the failed attempt for attribution/quotas
-                                    # (no tokens, but the request count matters).
-                                    _record(resp.status_code)
                                     if _fail_over(
                                         resp.status_code,
                                         detail,
                                         retry_after=_retry_after_header(resp),
                                     ):
-                                        logged = False
                                         scanner = _StreamUsageScanner()
                                         continue
+                                    # One usage row per request, not per attempt:
+                                    # quotas count rows. Failed attempts are in
+                                    # model_failures.
+                                    _record(resp.status_code)
                                     trace_event(
                                         request, "stream_error", status=resp.status_code
                                     )
@@ -2586,11 +2586,10 @@ async def chat_completions(request: Request):
                         yield _sse_error(str(exc), 503)
                         return
                     except httpx.RequestError as exc:
-                        _record(502)
                         if not sent and _fail_over(502, f"proxy upstream error: {exc}"):
-                            logged = False
                             scanner = _StreamUsageScanner()
                             continue
+                        _record(502)
                         trace_event(request, "stream_error", status=502)
                         yield _sse_error(f"proxy upstream error: {exc}", 502)
                         return
