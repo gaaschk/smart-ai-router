@@ -82,14 +82,16 @@ def schedule(task_ids: list[str], reps: int = 2) -> list[tuple[str, str, int]]:
     return [(t, s, r) for r in range(1, reps + 1) for t in task_ids for s in SETUPS]
 
 
-def hermes_cmd(model: str, data_dir: Path, workspace: Path, name: str) -> list[str]:
+def hermes_cmd(model: str, data_dir: Path, name: str) -> list[str]:
+    """The task folder is data_dir/workspace: Hermes's file tools only write under
+    /opt/data (HERMES_WRITE_SAFE_ROOT), as in Kevin's own Hermes."""
     return [
         "docker", "run", "--rm", "--name", name,
         "-e", "HERMES_UID=501", "-e", "HERMES_GID=20",
-        "-v", f"{data_dir}:/opt/data", "-v", f"{workspace}:/workspace",
+        "-v", f"{data_dir}:/opt/data",
         IMAGE,
-        "chat", "-Q", "--query-file", "/workspace/.prompt", "-m", model,
-        "--in", "/workspace", "--max-turns", "30", "--run-budget", "600",
+        "chat", "-Q", "--query-file", "/opt/data/.bench_prompt", "-m", model,
+        "--in", "/opt/data/workspace", "--max-turns", "30", "--run-budget", "600",
     ]  # fmt: skip
 
 
@@ -107,10 +109,11 @@ def run_one(
 ) -> dict:
     run_dir = work_root / f"{task.id}-{setup}-{rep}"
     shutil.rmtree(run_dir, ignore_errors=True)  # a crashed earlier attempt
-    data, ws = run_dir / "data", run_dir / "workspace"
+    data = run_dir / "data"
+    ws = data / "workspace"
     shutil.copytree(template_dir, data)
     seed_workspace(task, ws)
-    (ws / ".prompt").write_text(task.prompt)
+    (data / ".bench_prompt").write_text(task.prompt)
     name = f"hermes-bench-{task.id}-{setup}-{rep}".replace("_", "-")
 
     start = datetime.now(timezone.utc)
@@ -118,7 +121,7 @@ def run_one(
     answer, timed_out = "", False
     try:
         done = exec_fn(
-            hermes_cmd(SETUPS[setup], data, ws, name),
+            hermes_cmd(SETUPS[setup], data, name),
             capture_output=True,
             text=True,
             timeout=HARD_TIMEOUT_S,

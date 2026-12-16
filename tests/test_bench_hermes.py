@@ -178,9 +178,26 @@ def test_budget_stop_before_crossing_cap(tmp_path):
 
 
 def test_hermes_cmd_never_mounts_kevins_hermes(tmp_path):
-    argv = hermes_cmd(
-        "smart-auto", tmp_path / "hermes-bench" / "d", tmp_path / "w", "n"
-    )
+    argv = hermes_cmd("smart-auto", tmp_path / "hermes-bench" / "d", "n")
     assert not any("Services/hermes/" in a for a in argv)
     assert argv[:3] == ["docker", "run", "--rm"]
     assert "smart-auto" in argv
+
+
+def test_workspace_lives_inside_hermes_data_dir(tmp_path):
+    # Hermes only lets its file tools write under /opt/data (HERMES_WRITE_SAFE_ROOT),
+    # as in Kevin's own Hermes, so the task folder must sit inside the data dir.
+    argv = hermes_cmd("smart-auto", tmp_path / "d", "n")
+    assert argv.count("-v") == 1
+    assert argv[argv.index("--in") + 1] == "/opt/data/workspace"
+    assert argv[argv.index("--query-file") + 1] == "/opt/data/.bench_prompt"
+    db = _usage_db(tmp_path / "u.db", [])
+    main(
+        _argv(tmp_path, db, "--only", "script_run", "--reps", "1"),
+        exec_fn=FakeDocker(db),
+        settle_s=0,
+    )
+    data = tmp_path / "runs" / "script_run-A-1" / "data"
+    assert (data / "workspace" / "numbers.txt").exists()
+    assert (data / ".bench_prompt").exists()
+    assert not (data / "workspace" / ".prompt").exists()
