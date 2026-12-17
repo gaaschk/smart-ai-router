@@ -12,6 +12,9 @@ services:
       # database stores full paths of uploaded files.
       HOME: ${ROUTER_HOME:?}
       SMART_ROUTER_UPDATE_DIR: ${ROUTER_HOME}/update
+      # Docker deletes `docker logs` with the container, so updates lost the
+      # request_trace lines. This copy is on the data folder and survives.
+      SMART_ROUTER_LOG_FILE: ${ROUTER_HOME}/logs/router.log
     env_file: ["${ROUTER_DATA:?}/router.env"]
     ports: ["0.0.0.0:${ROUTER_PORT:-8001}:8001"]
     volumes: ["${ROUTER_DATA}:${ROUTER_HOME}"]
