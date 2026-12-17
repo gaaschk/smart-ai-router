@@ -43,6 +43,9 @@ def main():
         sys.exit(run_review_cli(sys.argv[2:]))
 
     _load_dotenv()
+    from smart_ai_router.log_file import install_from_env
+
+    install_from_env()
     port = int(os.environ.get("SMART_ROUTER_PORT", "8001"))
     uvicorn.run(create_app(), host="0.0.0.0", port=port)
 

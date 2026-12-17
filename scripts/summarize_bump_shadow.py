@@ -11,7 +11,11 @@ The estimate counts prompt tokens only (completion size is unknown at routing
 time), so use it to compare the two caps, not as a bill. The savings replay
 (scripts/replay_routing_savings.py) prices whole requests from the usage log.
 
+In the container the same lines are also in logs/router.log (and router.log.1
+... after rotation) on the data folder, so they survive updates.
+
     python3 scripts/summarize_bump_shadow.py logs/server.err
+    python3 scripts/summarize_bump_shadow.py ~/Services/smart-ai-router/data/logs/router.log*
     python3 scripts/summarize_bump_shadow.py logs/server.err --json
 """
 
