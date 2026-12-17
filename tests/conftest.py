@@ -4,6 +4,21 @@ import pytest
 
 from smart_ai_router import profile_cache as _profile_cache
 from smart_ai_router import settings as _settings
+from smart_ai_router.api import proxy as _proxy
+
+
+@pytest.fixture(autouse=True)
+def _no_local_gbrain(monkeypatch):
+    """Keep tests off a gbrain installed on this machine.
+
+    Real retrieval adds its own system message to prompts and takes seconds per
+    request. Tests of the gbrain path patch get_gbrain themselves.
+    """
+
+    def unavailable():
+        raise RuntimeError("gbrain is off in tests")
+
+    monkeypatch.setattr(_proxy, "get_gbrain", unavailable)
 
 
 @pytest.fixture(autouse=True)
