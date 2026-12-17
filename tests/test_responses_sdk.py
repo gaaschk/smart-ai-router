@@ -6,6 +6,7 @@ No paid external provider calls are made.
 
 import asyncio
 import json
+import time
 
 import httpx
 import httpx2
@@ -149,6 +150,10 @@ def test_agents_native_responses_multistep_tools(
     @function_tool
     def add(a: int, b: int) -> int:
         """Add two integers."""
+        # The SDK runs parallel tools in threads, so they finish in any order.
+        # Make the first finish last: its result must still be sent first.
+        if a == 1:
+            time.sleep(0.05)
         executed.append((a, b))
         return a + b
 
@@ -304,7 +309,8 @@ def test_agents_native_responses_multistep_tools(
                 app.state.capability_router.get_response(result.last_response_id, "")
                 is not None
             ) == stateful
-        assert executed == [(1, 2), (3, 4), (3, 7)]
+        assert sorted(executed[:2]) == [(1, 2), (3, 4)]
+        assert executed[2:] == [(3, 7)]
         assert paths == ["/v1/responses"] * 3
         assert bool(payloads[1].get("previous_response_id")) == stateful
         if stateful:
