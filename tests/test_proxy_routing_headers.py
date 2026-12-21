@@ -332,6 +332,12 @@ def test_request_trace_correlation_and_safe_error(client, monkeypatch, capsys):
         "first_response_bytes",
         "request_end",
     ]
+    selected = entries[1]
+    assert selected["mode"] == "open_pool" and selected["canary"] is False
+    assert 0 < selected["bar"] <= 1 and isinstance(selected["qualified"], bool)
+    assert selected["eligible"] >= selected["qualified_count"] >= 0
+    assert selected["est_tokens"] > 0
+    assert selected["context_excluded"] >= selected["context_excluded_qualified"] >= 0
     assert entries[3]["error_kind"] == "ReadTimeout"
     assert entries[-1]["outcome"] == "http_error" and entries[-1]["status"] == 502
 

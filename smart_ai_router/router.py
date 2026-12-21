@@ -326,6 +326,13 @@ class RouteDecision:
     reject_excluded: int = 0
     # Qualified models removed for a raw reject rate over max_reject_rate, once
     # they have reject_min_outcomes turns in this bucket. Same reason as above.
+    context_excluded: int = 0
+    # Models that passed every other filter but whose context window can't hold
+    # the estimated prompt plus the reply reserve.
+    context_excluded_qualified: int = 0
+    # Of those, how many would have cleared every bar. Non-zero means prompt size,
+    # not the quality bar, ruled out a qualified model, so the pick may be dearer
+    # than the prompt's bar alone required. Logged so a replay can attribute it.
     explored: bool = False
     # Picked as an unproven cheaper model near the bar, not as the normal pick.
     explore_window: float = 0.0  # how far under the bar an explored pick may be
@@ -573,6 +580,7 @@ def _select(
     reject_excluded = 0
     agentic_excluded = 0
     slow_excluded = 0
+    too_big_for: list[ModelSpec] = []
     output_deprioritized = 0
     reserve = _context_reserve()
 
@@ -705,6 +713,7 @@ def _select(
             # (a mistaken exclusion routes one prompt to a dearer model, an
             # optimistic estimate is a provider 400) says bias the check high.
             if est_tokens * 11 // 10 + reserve > spec.ctx_k * 1000:
+                too_big_for.append(spec)
                 return False
         return True
 
@@ -765,6 +774,10 @@ def _select(
             qualified_count=qualified_count,
             agentic_excluded=agentic_excluded,
             slow_excluded=slow_excluded,
+            context_excluded=len(too_big_for),
+            context_excluded_qualified=sum(
+                1 for s in too_big_for if _margin(s, requirements) >= 0
+            ),
             output_deprioritized=output_deprioritized,
             reject_excluded=reject_excluded,
             explored=explored,
