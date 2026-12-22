@@ -809,3 +809,39 @@ def test_bump_cap_shadow_failure_is_observational(client, monkeypatch, capsys):
     ]
     assert event["outcome"] == "comparison_failed"
     assert "private shadow error" not in json.dumps(event)
+
+
+def test_slow_gbrain_does_not_block_the_event_loop(client, monkeypatch):
+    """gbrain is a blocking subprocess; other requests must keep being served."""
+    import asyncio
+    import threading
+
+    from smart_ai_router.api import proxy
+
+    loop_ran = threading.Event()
+    seen = []
+
+    def enrich(messages, *args, **kwargs):
+        # Only a free event loop can run the callback while we wait here.
+        client.loop.call_soon_threadsafe(loop_ran.set)
+        seen.append(loop_ran.wait(timeout=2))
+        return messages
+
+    monkeypatch.setattr(proxy, "_enrich_with_gbrain_context", enrich)
+
+    async def check():
+        client.loop = asyncio.get_running_loop()
+        transport = httpx.ASGITransport(app=client.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://t") as http:
+            return await http.request(
+                "POST",
+                "/v1/chat/completions",
+                json={
+                    "model": "smart-auto",
+                    "agent": False,
+                    "messages": [{"role": "user", "content": "Reverse a list."}],
+                },
+            )
+
+    asyncio.run(check())
+    assert seen == [True]

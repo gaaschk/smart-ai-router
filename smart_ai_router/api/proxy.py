@@ -1290,7 +1290,7 @@ def _enrich_with_gbrain_context(
     try:
         gbrain = get_gbrain()
         results = gbrain.hybrid_query(
-            prompt_text, limit=5, expand=True, source_id=source_id
+            prompt_text, limit=5, expand=False, source_id=source_id
         )
 
         if not results:
@@ -2097,8 +2097,12 @@ async def chat_completions(request: Request):
     # surface another's private knowledge.
     gbrain_source = source_id_for_user(user) if use_memory else ""
     if use_memory:
-        forward_body["messages"] = _enrich_with_gbrain_context(
-            forward_body.get("messages") or [], prompt_text, source_id=gbrain_source
+        # gbrain is a blocking subprocess: keep it off the event loop.
+        forward_body["messages"] = await asyncio.to_thread(
+            _enrich_with_gbrain_context,
+            forward_body.get("messages") or [],
+            prompt_text,
+            source_id=gbrain_source,
         )
 
     # Search the web when the prompt turns on facts that move. Set on forward_body

@@ -95,3 +95,13 @@ def test_save_back_ensures_the_source_then_remembers_with_it(monkeypatch):
     assert args[3] == "kevin-gaasch"  # source_id positional arg
     assert "What is X?" in args[1]
     assert "X is Y." in args[1]
+
+
+def test_enrich_skips_query_expansion():
+    """Expansion adds about 2s to every chat request."""
+    fake_gbrain = MagicMock()
+    fake_gbrain.hybrid_query.return_value = []
+    with patch("smart_ai_router.api.proxy.get_gbrain", return_value=fake_gbrain):
+        _enrich_with_gbrain_context([], "a long enough prompt to search")
+    _, kwargs = fake_gbrain.hybrid_query.call_args
+    assert kwargs["expand"] is False
