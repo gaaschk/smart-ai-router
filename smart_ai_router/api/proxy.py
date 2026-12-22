@@ -874,11 +874,16 @@ def _enforce_rate_limit(cr, request: Request) -> None:
         return
     if not record.rl_max_req and not record.rl_max_tokens:
         return
-    recent = cr.recent_usage(record.user, window_start_for(record))
     if getattr(record, "is_admin", False):
         # Every admin key logs as the one admin identity, so count only this
         # key's own rows: one tool's traffic must not use up another's limit.
-        recent = [r for r in recent if r.key_prefix == record.key_prefix]
+        recent = [
+            r
+            for r in cr.recent_usage("admin", window_start_for(record))
+            if r.key_prefix == record.key_prefix
+        ]
+    else:
+        recent = cr.recent_usage(record.user, window_start_for(record))
     status = check_rate_limit(record, recent)
     if not status.allowed:
         raise HTTPException(
