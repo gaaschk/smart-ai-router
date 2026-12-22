@@ -121,3 +121,30 @@ def test_a_partial_name_does_not_match():
     assert _models_named(["acme/coder-large"], catalog) == {
         "openrouter/acme/coder-large"
     }
+
+
+def _remember_dear_answered_last(monkeypatch):
+    """Cache affinity on, with the dearer model recorded as last answering."""
+    from smart_ai_router import cache_affinity
+
+    tracker = cache_affinity.AffinityTracker()
+    monkeypatch.setattr(cache_affinity, "tracker", tracker)
+    monkeypatch.setenv("SMART_ROUTER_CACHE_AFFINITY", "on")
+    monkeypatch.setenv("SMART_ROUTER_CACHE_AFFINITY_MIN_TOKENS", "0")
+    messages = [{"role": "user", "content": "Refactor this Python parser."}]
+    tracker.remember("", messages, "openrouter/acme/dear-coder")
+
+
+def test_cache_affinity_keeps_the_last_model_when_nothing_is_excluded(
+    client, monkeypatch
+):
+    _remember_dear_answered_last(monkeypatch)
+    assert _chat(client).status_code == 200
+    assert client.sent[-1]["model"] == "acme/dear-coder"
+
+
+def test_cache_affinity_does_not_pin_a_retry_to_an_excluded_model(client, monkeypatch):
+    _remember_dear_answered_last(monkeypatch)
+    r = _chat(client, exclude_models=["acme/dear-coder"])
+    assert r.status_code == 200
+    assert client.sent[-1]["model"] == "mistralai/cheap-coder"
