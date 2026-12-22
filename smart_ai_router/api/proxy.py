@@ -140,14 +140,19 @@ def _models_named(raw: object, catalog: list[ModelSpec]) -> set[str]:
     if not isinstance(raw, list):
         return set()
     wanted = {
-        r.strip().lower() for r in raw[:MAX_CLIENT_EXCLUDED] if isinstance(r, str) and r.strip()
+        r.strip().lower()
+        for r in raw[:MAX_CLIENT_EXCLUDED]
+        if isinstance(r, str) and r.strip()
     }
     if not wanted:
         return set()
     return {
         spec.value
         for spec in catalog
-        if any(spec.value.lower() == w or spec.value.lower().endswith("/" + w) for w in wanted)
+        if any(
+            spec.value.lower() == w or spec.value.lower().endswith("/" + w)
+            for w in wanted
+        )
     }
 
 

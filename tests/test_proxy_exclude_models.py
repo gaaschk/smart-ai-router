@@ -20,7 +20,11 @@ from smart_ai_router.store.sqlite_store import SqliteStore
 _PROFILE = {"software_engineering": 0.95, "general_knowledge": 0.75}
 _OK = {
     "choices": [
-        {"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}
+        {
+            "index": 0,
+            "message": {"role": "assistant", "content": "ok"},
+            "finish_reason": "stop",
+        }
     ],
     "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
 }
@@ -81,7 +85,12 @@ def test_without_the_field_the_cheapest_model_answers(client):
 
 
 @pytest.mark.parametrize(
-    "named", ["mistralai/cheap-coder", "openrouter/mistralai/cheap-coder", "MistralAI/Cheap-Coder"]
+    "named",
+    [
+        "mistralai/cheap-coder",
+        "openrouter/mistralai/cheap-coder",
+        "MistralAI/Cheap-Coder",
+    ],
 )
 def test_a_named_model_is_not_picked_again(client, named):
     r = _chat(client, exclude_models=[named])
@@ -109,4 +118,6 @@ def test_a_malformed_field_is_ignored(client, junk):
 def test_a_partial_name_does_not_match():
     catalog = [_spec("openrouter/acme/coder-large", 1)]
     assert _models_named(["coder"], catalog) == set()
-    assert _models_named(["acme/coder-large"], catalog) == {"openrouter/acme/coder-large"}
+    assert _models_named(["acme/coder-large"], catalog) == {
+        "openrouter/acme/coder-large"
+    }
