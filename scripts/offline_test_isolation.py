@@ -1,15 +1,18 @@
-"""Mac development isolation: prevent default proxy memory integration access."""
+"""Mac development isolation: keep tests off a locally installed GBrain.
+
+Chat no longer calls GBrain; only the Memory tab's routes do. A real gbrain
+takes seconds per call. Tests of those routes patch get_gbrain themselves.
+tests/conftest.py loads this same fixture for every test.
+"""
 
 import pytest
 
 
 @pytest.fixture(autouse=True)
 def isolate_default_proxy_memory(monkeypatch):
-    from smart_ai_router.api import proxy
+    from smart_ai_router.api import gbrain_routes
 
-    monkeypatch.setattr(
-        proxy, "_enrich_with_gbrain_context", lambda messages, *args, **kwargs: messages
-    )
-    monkeypatch.setattr(
-        proxy, "_schedule_gbrain_save_back", lambda *args, **kwargs: None
-    )
+    def unavailable():
+        raise RuntimeError("gbrain is off in tests")
+
+    monkeypatch.setattr(gbrain_routes, "get_gbrain", unavailable)

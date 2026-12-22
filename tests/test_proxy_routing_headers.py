@@ -228,21 +228,31 @@ def test_classifier_budget_is_applied_at_chat_endpoint(client, monkeypatch):
 
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("mode", [None, "on", "off"])
-def test_gbrain_request_opt_out(client, monkeypatch, stream, mode):
+def test_chat_never_calls_gbrain(client, monkeypatch, stream, mode):
+    """GBrain is out of the chat path: no retrieval, no save-back, whatever the
+    client sends in X-Smart-Router-Memory. The header is still accepted and the
+    reply reports memory as off."""
     from contextlib import asynccontextmanager
     from unittest.mock import Mock
 
-    from smart_ai_router.api import proxy
+    from smart_ai_router import gbrain_client
+
+    # Record any use of a GBrain client, however the proxy might import it.
+    touched = Mock()
+    monkeypatch.setattr(gbrain_client, "_client", None, raising=False)
+    monkeypatch.setattr(
+        gbrain_client.GBrainClient, "__init__", lambda self, *a, **k: touched("init")
+    )
+    for name in ("hybrid_query", "search", "remember", "ensure_source"):
+        monkeypatch.setattr(
+            gbrain_client.GBrainClient,
+            name,
+            lambda self, *a, _n=name, **k: touched(_n) or [],
+        )
 
     messages = [
         {"role": "user", "content": "Write a Python function to reverse a linked list."}
     ]
-    enrich = Mock(
-        return_value=messages + [{"role": "system", "content": "Memory fixture"}]
-    )
-    remember = Mock()
-    monkeypatch.setattr(proxy, "_enrich_with_gbrain_context", enrich)
-    monkeypatch.setattr(proxy, "_schedule_gbrain_save_back", remember)
 
     @asynccontextmanager
     async def fake_stream(self, method, url, **kwargs):
@@ -270,15 +280,21 @@ def test_gbrain_request_opt_out(client, monkeypatch, stream, mode):
         },
     )
     assert response.status_code == 200
-    assert response.headers["X-Smart-Router-Memory"] == (mode or "on")
-    if mode == "off":
-        enrich.assert_not_called()
-        remember.assert_not_called()
-        assert client.sent[-1]["messages"] == messages
-    else:
-        enrich.assert_called_once()
-        remember.assert_called_once()
-        assert client.sent[-1]["messages"][-1]["content"] == "Memory fixture"
+    assert response.headers["X-Smart-Router-Memory"] == "off"
+    touched.assert_not_called()
+    assert client.sent[-1]["messages"] == messages
+    assert not any(
+        "Relevant Context from Personal Knowledge" in str(m.get("content"))
+        for m in client.sent[-1]["messages"]
+    )
+
+
+def test_tests_never_reach_a_local_gbrain():
+    """The shared guard keeps the Memory tab's routes off a real gbrain."""
+    from smart_ai_router.api import gbrain_routes
+
+    with pytest.raises(RuntimeError, match="gbrain is off in tests"):
+        gbrain_routes.get_gbrain()
 
 
 def test_invalid_gbrain_memory_header_is_rejected(client):

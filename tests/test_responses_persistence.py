@@ -25,14 +25,7 @@ def setup(monkeypatch):
         "MODEL_DENYLIST",
     ):
         monkeypatch.setenv("SMART_ROUTER_" + name, "")
-    from smart_ai_router.api import proxy
 
-    monkeypatch.setattr(
-        proxy, "_enrich_with_gbrain_context", lambda messages, *args, **kwargs: messages
-    )
-    monkeypatch.setattr(
-        proxy, "_schedule_gbrain_save_back", lambda *args, **kwargs: None
-    )
     store = SqliteStore(":memory:")
     store.upsert_model(
         ModelSpec(

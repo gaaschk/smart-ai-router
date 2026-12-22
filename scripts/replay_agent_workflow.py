@@ -217,18 +217,6 @@ def offline_router(transport, usd_in, usd_out):
             stack.enter_context(
                 patch("smart_ai_router.api.proxy._OPENROUTER_BASE", BASE)
             )
-            stack.enter_context(
-                patch(
-                    "smart_ai_router.api.proxy._enrich_with_gbrain_context",
-                    lambda m, *a, **k: m,
-                )
-            )
-            stack.enter_context(
-                patch(
-                    "smart_ai_router.api.proxy._schedule_gbrain_save_back",
-                    lambda *a, **k: None,
-                )
-            )
             adapter_transport = httpx.ASGITransport(app=create_app(cr))
             yield cr, adapter_transport
     finally:
