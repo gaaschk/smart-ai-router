@@ -166,6 +166,21 @@ class ApiKey:
     rl_window_s: int = 0  # Phase 3: rate-limit window seconds (0 = off)
     rl_max_req: int = 0  # Phase 3: max requests / window
     rl_max_tokens: int = 0  # Phase 3: max tokens / window
+    # A database key the operator marked as admin: it authenticates as the admin
+    # identity, exactly like an SMART_ROUTER_API_KEYS key, but has its own prefix
+    # in the usage log and its own limits below. This is what lets each of the
+    # operator's tools (crews, an editor, an agent) run on its own key without
+    # losing admin access, and lets the usage log tell those tools apart.
+    is_admin: bool = False
+    # Per-key output ceiling: a caller's max_tokens (or the router's default) is
+    # lowered to this. 0 = no key ceiling, the model's own limit still applies.
+    max_output_tokens: int = 0
+    # Per-key output default, used in place of the default_max_tokens setting
+    # when a request names no max_tokens. 0 = use the setting.
+    default_max_tokens: int = 0
+    # Per-key failover attempts, in place of the failover_attempts setting.
+    # -1 = use the setting; 0 turns failover off for this key.
+    failover_attempts: int = -1
     id: int = 0
     created_at: str = ""
     last_used_at: str = ""
@@ -356,5 +371,20 @@ class UsageRecord:
     # True when this call was an exploration pick (reject-rate routing sampling a
     # model it has little data on) rather than the normal choice.
     explored: bool = False
+    # Why the reply stopped, as the provider reported it: "stop", "length" (cut
+    # off at the output ceiling), "tool_calls", "content_filter", "error", or ""
+    # when unknown (older rows, failed dispatches, providers that don't say).
+    # Recorded because a cut-off reply is a 200: without this column the usage
+    # log cannot tell "the model finished" from "the model was stopped".
+    finish_reason: str = ""
+    # The output ceiling the caller asked for (0 = named none) and the one the
+    # router actually sent, plus why they differ: "model_ceiling" (the routed
+    # model can't emit that much), "context" (prompt + output didn't fit the
+    # window), "key_cap" (this key's max_output_tokens), "public_cap" (anonymous
+    # or self-serve ceiling). Empty when nothing was lowered. Together they show
+    # whether a cut-off was the caller's own limit or one the router imposed.
+    requested_max_tokens: int = 0
+    sent_max_tokens: int = 0
+    clamp_reason: str = ""
     id: int = 0
     ts: str = ""

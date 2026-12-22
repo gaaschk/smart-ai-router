@@ -20,6 +20,7 @@ from smart_ai_router.api.schemas import (
     ApiKeyCreatedResponse,
     ApiKeyCreateRequest,
     ApiKeyEnabledRequest,
+    ApiKeyLimitsRequest,
     ApiKeyResponse,
     ApplyUpdateResponse,
     CapabilitiesResponse,
@@ -949,6 +950,10 @@ def create_api_key(body: ApiKeyCreateRequest, request: Request):
         rl_window_s=body.rl_window_s,
         rl_max_req=body.rl_max_req,
         rl_max_tokens=body.rl_max_tokens,
+        is_admin=body.is_admin,
+        max_output_tokens=body.max_output_tokens,
+        default_max_tokens=body.default_max_tokens,
+        failover_attempts=body.failover_attempts,
     )
     created = cr.create_api_key(record)
     # Only place the plaintext key is ever exposed — the caller must save it now.
@@ -965,6 +970,38 @@ def set_api_key_enabled(key_prefix: str, body: ApiKeyEnabledRequest, request: Re
         raise HTTPException(status_code=404, detail=f"Key {key_prefix!r} not found")
     match = next((k for k in cr.all_api_keys() if k.key_prefix == key_prefix), None)
     return _to_api_key_response(match)
+
+
+@api_router.put("/keys/{key_prefix}/limits", response_model=ApiKeyResponse)
+def set_api_key_limits(key_prefix: str, body: ApiKeyLimitsRequest, request: Request):
+    """Change a key's limit profile in place; only the fields sent change.
+
+    How each tool gets its own ceilings: give it its own key, then loosen or
+    tighten that key here without touching anyone else's, or the settings.
+    """
+    _require_admin(request)
+    cr = _router_instance(request)
+    changes = body.model_dump(exclude_none=True)
+    updated = cr.update_api_key_limits(key_prefix, **changes)
+    if updated is None:
+        raise HTTPException(status_code=404, detail=f"Key {key_prefix!r} not found")
+    return _to_api_key_response(updated)
+
+
+@api_router.get("/limits")
+def limits_report(request: Request, days: int = 30):
+    """How often requests ran into limits, per key and model, over `days`.
+
+    Cut-off replies and lowered output ceilings come from the usage log; provider
+    refusals (context too long, rate limits, out of credit) from model failures.
+    Admin-only: it names every key's traffic.
+    """
+    _require_admin(request)
+    cr = _router_instance(request)
+    days = min(max(1, days), 365)
+    since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    report = cr.limits_report(since)
+    return {"days": days, "since": since, **report}
 
 
 @api_router.delete("/keys/{key_prefix}", status_code=204)
@@ -1027,6 +1064,10 @@ def _to_api_key_response(k) -> ApiKeyResponse:
         rl_window_s=k.rl_window_s,
         rl_max_req=k.rl_max_req,
         rl_max_tokens=k.rl_max_tokens,
+        is_admin=bool(getattr(k, "is_admin", False)),
+        max_output_tokens=int(getattr(k, "max_output_tokens", 0) or 0),
+        default_max_tokens=int(getattr(k, "default_max_tokens", 0) or 0),
+        failover_attempts=int(getattr(k, "failover_attempts", -1)),
         created_at=k.created_at,
         last_used_at=k.last_used_at,
     )

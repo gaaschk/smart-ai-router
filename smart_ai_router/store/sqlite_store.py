@@ -187,6 +187,28 @@ class SqliteStore(MatrixStore):
                 self._conn.execute(
                     "ALTER TABLE model_failures ADD COLUMN retry_after_s INTEGER DEFAULT 0"
                 )
+            if "key_prefix" not in failure_columns:
+                # Which key the failed request came in on, so failures can be
+                # counted per tool once each tool has its own key.
+                self._conn.execute(
+                    "ALTER TABLE model_failures ADD COLUMN key_prefix TEXT DEFAULT ''"
+                )
+            key_columns = {
+                r[1] for r in self._conn.execute("PRAGMA table_info(api_keys)")
+            }
+            # Additive migration: per-key limit profile (see models.ApiKey). The
+            # defaults reproduce today's behavior exactly: not admin, no key
+            # ceilings, failover from the setting.
+            for name, sql_type in (
+                ("is_admin", "INTEGER DEFAULT 0"),
+                ("max_output_tokens", "INTEGER DEFAULT 0"),
+                ("default_max_tokens", "INTEGER DEFAULT 0"),
+                ("failover_attempts", "INTEGER DEFAULT -1"),
+            ):
+                if name not in key_columns:
+                    self._conn.execute(
+                        f"ALTER TABLE api_keys ADD COLUMN {name} {sql_type}"
+                    )
             self._conn.execute("""
                 CREATE TABLE IF NOT EXISTS files (
                     id             TEXT PRIMARY KEY,
@@ -492,6 +514,13 @@ class SqliteStore(MatrixStore):
             for name, sql_type in (
                 ("requested_model", "TEXT DEFAULT ''"),
                 ("escalated", "INTEGER DEFAULT 0"),
+                # Why a reply stopped and what output ceiling it ran under. See
+                # UsageRecord.finish_reason / requested_max_tokens. Empty / 0 for
+                # older rows, which never recorded it.
+                ("finish_reason", "TEXT DEFAULT ''"),
+                ("requested_max_tokens", "INTEGER DEFAULT 0"),
+                ("sent_max_tokens", "INTEGER DEFAULT 0"),
+                ("clamp_reason", "TEXT DEFAULT ''"),
             ):
                 try:
                     self._conn.execute(
@@ -736,8 +765,9 @@ class SqliteStore(MatrixStore):
             cur = self._conn.execute(
                 """INSERT INTO api_keys (
                     key_hash, user, key_prefix, enabled, scope_models, max_tier,
-                    rl_window_s, rl_max_req, rl_max_tokens, created_at, last_used_at
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                    rl_window_s, rl_max_req, rl_max_tokens, created_at, last_used_at,
+                    is_admin, max_output_tokens, default_max_tokens, failover_attempts
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     key.key_hash,
                     key.user,
@@ -750,6 +780,10 @@ class SqliteStore(MatrixStore):
                     key.rl_max_tokens,
                     created,
                     key.last_used_at,
+                    1 if key.is_admin else 0,
+                    max(0, int(key.max_output_tokens or 0)),
+                    max(0, int(key.default_max_tokens or 0)),
+                    int(key.failover_attempts),
                 ),
             )
             self._conn.commit()
@@ -789,6 +823,42 @@ class SqliteStore(MatrixStore):
             self._conn.commit()
         return cur.rowcount > 0
 
+    _LIMIT_FIELDS = (
+        "is_admin",
+        "scope_models",
+        "max_tier",
+        "rl_window_s",
+        "rl_max_req",
+        "rl_max_tokens",
+        "max_output_tokens",
+        "default_max_tokens",
+        "failover_attempts",
+    )
+
+    def update_api_key_limits(self, key_prefix: str, **limits) -> ApiKey | None:
+        unknown = set(limits) - set(self._LIMIT_FIELDS)
+        if unknown:
+            raise ValueError(f"unknown key limit(s): {', '.join(sorted(unknown))}")
+        if limits:
+            cols = ", ".join(f"{name}=?" for name in limits)
+            values = [
+                (1 if v else 0) if name == "is_admin" else v
+                for name, v in limits.items()
+            ]
+            with self._lock:
+                cur = self._conn.execute(
+                    f"UPDATE api_keys SET {cols} WHERE key_prefix=?",  # nosec B608 - column names are from _LIMIT_FIELDS
+                    (*values, key_prefix),
+                )
+                self._conn.commit()
+            if cur.rowcount == 0:
+                return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM api_keys WHERE key_prefix=?", (key_prefix,)
+            ).fetchone()
+        return self._row_to_api_key(row) if row else None
+
     def recreate_api_key(
         self, key_prefix: str, *, new_hash: str, new_prefix: str
     ) -> ApiKey | None:
@@ -826,11 +896,12 @@ class SqliteStore(MatrixStore):
         user: str = "",
         failed_over_to: str = "",
         retry_after_s: int = 0,
+        key_prefix: str = "",
     ) -> None:
         with self._lock:
             self._conn.execute(
                 "INSERT INTO model_failures (ts, model, status, detail, user, "
-                "failed_over_to, retry_after_s) VALUES (?,?,?,?,?,?,?)",
+                "failed_over_to, retry_after_s, key_prefix) VALUES (?,?,?,?,?,?,?,?)",
                 (
                     _utcnow_iso(),
                     model,
@@ -839,9 +910,57 @@ class SqliteStore(MatrixStore):
                     user,
                     failed_over_to,
                     max(0, int(retry_after_s or 0)),
+                    key_prefix,
                 ),
             )
             self._conn.commit()
+
+    def limits_report(self, since_ts: str) -> dict:
+        """How often requests ran into a limit since `since_ts`, per key and model.
+
+        Two sources, because the two kinds of limit leave different traces. A
+        reply cut off at its output ceiling is a 200 and lives only in usage_log
+        (finish_reason / clamp_reason); a provider refusing a request (context
+        too long, rate limited, out of credit) is a model_failures row, kept
+        whether or not failover then rescued the request.
+        """
+        with self._lock:
+            usage = self._conn.execute(
+                """SELECT user, key_prefix, routed_model,
+                          COUNT(*) AS requests,
+                          SUM(CASE WHEN finish_reason='length' THEN 1 ELSE 0 END)
+                              AS cut_off,
+                          SUM(CASE WHEN clamp_reason!='' THEN 1 ELSE 0 END)
+                              AS lowered,
+                          SUM(CASE WHEN clamp_reason='model_ceiling' THEN 1 ELSE 0 END)
+                              AS lowered_model_ceiling,
+                          SUM(CASE WHEN clamp_reason='context' THEN 1 ELSE 0 END)
+                              AS lowered_context,
+                          SUM(CASE WHEN clamp_reason='key_cap' THEN 1 ELSE 0 END)
+                              AS lowered_key_cap,
+                          SUM(CASE WHEN status>=400 THEN 1 ELSE 0 END) AS errors,
+                          SUM(cost_usd) AS cost_usd
+                   FROM usage_log
+                   WHERE ts>=? AND (kind='proxy' OR kind='' OR kind IS NULL)
+                   GROUP BY user, key_prefix, routed_model
+                   ORDER BY cut_off DESC, errors DESC, requests DESC""",
+                (since_ts,),
+            ).fetchall()
+            failures = self._conn.execute(
+                """SELECT user, key_prefix, model, status, COUNT(*) AS failures,
+                          SUM(CASE WHEN failed_over_to!='' THEN 1 ELSE 0 END)
+                              AS rescued,
+                          MAX(detail) AS sample_detail
+                   FROM model_failures
+                   WHERE ts>=?
+                   GROUP BY user, key_prefix, model, status
+                   ORDER BY failures DESC""",
+                (since_ts,),
+            ).fetchall()
+        return {
+            "usage": [dict(r) for r in usage],
+            "failures": [dict(r) for r in failures],
+        }
 
     def recent_model_failures(self, since_ts: str, limit: int = 200) -> list[dict]:
         with self._lock:
@@ -868,8 +987,9 @@ class SqliteStore(MatrixStore):
                     prompt_tokens, completion_tokens, cost_usd, status,
                     tokens_estimated, profile_json, classifier, latency_ms,
                     tools_offered, tool_stalled, modality, requested_model, escalated,
-                    explored, provider_attempt_ms, cached_tokens
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    explored, provider_attempt_ms, cached_tokens,
+                    finish_reason, requested_max_tokens, sent_max_tokens, clamp_reason
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     ts,
                     usage.kind or _PROXY_KIND,
@@ -896,6 +1016,10 @@ class SqliteStore(MatrixStore):
                     1 if usage.explored else 0,
                     max(0, int(usage.provider_attempt_ms or 0)),
                     max(0, int(usage.cached_tokens or 0)),
+                    (usage.finish_reason or "")[:32],
+                    max(0, int(usage.requested_max_tokens or 0)),
+                    max(0, int(usage.sent_max_tokens or 0)),
+                    (usage.clamp_reason or "")[:32],
                 ),
             )
             self._conn.commit()
@@ -1981,6 +2105,23 @@ class SqliteStore(MatrixStore):
             rl_window_s=row["rl_window_s"] or 0,
             rl_max_req=row["rl_max_req"] or 0,
             rl_max_tokens=row["rl_max_tokens"] or 0,
+            is_admin=bool(row["is_admin"]) if "is_admin" in row.keys() else False,
+            max_output_tokens=(
+                row["max_output_tokens"] or 0
+                if "max_output_tokens" in row.keys()
+                else 0
+            ),
+            default_max_tokens=(
+                row["default_max_tokens"] or 0
+                if "default_max_tokens" in row.keys()
+                else 0
+            ),
+            failover_attempts=(
+                int(row["failover_attempts"])
+                if "failover_attempts" in row.keys()
+                and row["failover_attempts"] is not None
+                else -1
+            ),
             created_at=row["created_at"] or "",
             last_used_at=row["last_used_at"] or "",
         )
@@ -2014,6 +2155,14 @@ class SqliteStore(MatrixStore):
             tool_stalled=cls._bool_column(row, "tool_stalled"),
             explored=cls._bool_column(row, "explored"),
             cached_tokens=int(cls._num_column(row, "cached_tokens")),
+            finish_reason=(
+                row["finish_reason"] or "" if "finish_reason" in row.keys() else ""
+            ),
+            requested_max_tokens=int(cls._num_column(row, "requested_max_tokens")),
+            sent_max_tokens=int(cls._num_column(row, "sent_max_tokens")),
+            clamp_reason=(
+                row["clamp_reason"] or "" if "clamp_reason" in row.keys() else ""
+            ),
         )
 
     @staticmethod

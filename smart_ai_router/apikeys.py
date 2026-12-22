@@ -37,3 +37,14 @@ def hash_key(key: str) -> str:
 def display_prefix(key: str) -> str:
     """Return the non-secret leading slice of a key, for display/identification."""
     return key[:_DISPLAY_PREFIX_LEN]
+
+
+def env_key_prefix(key: str) -> str:
+    """Non-secret label for an SMART_ROUTER_API_KEYS key, for the usage log.
+
+    Env keys have no stored record and so no display prefix of their own. A
+    short slice of the key's SHA-256 identifies which env key a request used
+    without revealing any part of the key itself (the plaintext prefix would,
+    and env keys are not guaranteed to carry the random `sk-smart-` body).
+    """
+    return f"env:{hash_key(key)[:8]}"

@@ -465,6 +465,32 @@ class ApiKeyCreateRequest(BaseModel):
     rl_window_s: int = Field(0, description="Phase 3: rate-limit window seconds")
     rl_max_req: int = Field(0, description="Phase 3: max requests / window")
     rl_max_tokens: int = Field(0, description="Phase 3: max tokens / window")
+    is_admin: bool = Field(
+        False, description="Authenticate as admin, with this key's own limits"
+    )
+    max_output_tokens: int = Field(
+        0, ge=0, description="Output ceiling for this key (0 = no key ceiling)"
+    )
+    default_max_tokens: int = Field(
+        0, ge=0, description="Output default when a request names none (0 = setting)"
+    )
+    failover_attempts: int = Field(
+        -1, ge=-1, description="Failover attempts for this key (-1 = setting)"
+    )
+
+
+class ApiKeyLimitsRequest(BaseModel):
+    """Change a key's limit profile. Only the fields sent are changed."""
+
+    is_admin: bool | None = None
+    scope_models: str | None = None
+    max_tier: int | None = Field(None, ge=0)
+    rl_window_s: int | None = Field(None, ge=0)
+    rl_max_req: int | None = Field(None, ge=0)
+    rl_max_tokens: int | None = Field(None, ge=0)
+    max_output_tokens: int | None = Field(None, ge=0)
+    default_max_tokens: int | None = Field(None, ge=0)
+    failover_attempts: int | None = Field(None, ge=-1)
 
 
 class ApiKeyResponse(BaseModel):
@@ -478,6 +504,10 @@ class ApiKeyResponse(BaseModel):
     rl_window_s: int = 0
     rl_max_req: int = 0
     rl_max_tokens: int = 0
+    is_admin: bool = False
+    max_output_tokens: int = 0
+    default_max_tokens: int = 0
+    failover_attempts: int = -1
     created_at: str = ""
     last_used_at: str = ""
 
