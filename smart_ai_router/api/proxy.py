@@ -49,8 +49,6 @@ from smart_ai_router.agent_loop import run_agent_loop
 from smart_ai_router.api.request_trace import TracedUpstream, trace_event
 from smart_ai_router.classifier import classify_profile, is_actionable
 from smart_ai_router.fileref import FileRefError, contains_image, resolve_file_refs
-from smart_ai_router.gbrain_client import get_client as get_gbrain
-from smart_ai_router.gbrain_client import source_id_for_user
 from smart_ai_router.llm_classifier import (
     ClassifierTarget,
     classifier_fallback_model,
@@ -389,7 +387,7 @@ class _StreamUsageScanner:
         # streamed reply can be observed at all. Used by turn capture; harmless
         # (a few hundred bytes) when capture is off.
         self._calls: dict[int, dict] = {}
-        # Full reply text, for the GBrain save-back (see _schedule_gbrain_save_back).
+        # Full reply text, for callers that need the assembled reply.
         # A second accumulator alongside _content_len rather than deriving one
         # from the other, because content_len exists for a cheap token estimate
         # and losing that cheap-path property to hold a growing string would be
@@ -457,7 +455,7 @@ class _StreamUsageScanner:
 
     @property
     def content_text(self) -> str:
-        """The full assembled reply text, for the GBrain save-back."""
+        """The full assembled reply text."""
         return "".join(self._content_parts)
 
     def tool_calls(self) -> list[dict]:
@@ -516,9 +514,9 @@ def _message_text(msg: dict) -> str:
 def _extract_prompt(messages: list[dict]) -> str:
     """The last user message - what the request is literally asking for.
 
-    This is the caller's own turn, used for GBrain retrieval and save-back where
-    the point is the question itself. For routing, see _classify_text: the last
-    turn alone is not enough to know how hard the *work* is.
+    This is the caller's own turn, used where the point is the question itself.
+    For routing, see _classify_text: the last turn alone is not enough to know
+    how hard the *work* is.
     """
     for msg in reversed(messages):
         if msg.get("role") == "user":
@@ -1263,116 +1261,6 @@ def list_models(request: Request):
     }
 
 
-def _enrich_with_gbrain_context(
-    messages: list[dict[str, Any]], prompt_text: str, source_id: str = ""
-) -> list[dict[str, Any]]:
-    """
-    Retrieve relevant context from GBrain and prepend it to the message list.
-
-    This implements Retrieval-Augmented Generation (RAG) so every chat has access
-    to the user's personal knowledge base. If GBrain is unavailable or retrieval
-    fails, returns messages unchanged (best-effort, non-blocking).
-
-    Args:
-        messages: Incoming message list from the client
-        prompt_text: Extracted last user message for context retrieval
-        source_id: GBrain source to search - "" for the shared/default brain
-            (admin, open-mode), a per-user slug otherwise. See
-            gbrain_client.source_id_for_user(). A source with nothing written
-            to it yet simply returns no results, same as an empty brain.
-
-    Returns:
-        Message list with GBrain context prepended as a system message
-    """
-    if not prompt_text or len(prompt_text) < 10:
-        return messages  # Too short to search meaningfully
-
-    try:
-        gbrain = get_gbrain()
-        results = gbrain.hybrid_query(
-            prompt_text, limit=5, expand=True, source_id=source_id
-        )
-
-        if not results:
-            return messages  # No context found
-
-        # Format context chunks into a readable block
-        context_chunks = [
-            f"[{r.get('title', 'Untitled')}] {r.get('chunk_text', '')}"
-            for r in results
-            if r.get("chunk_text")
-        ]
-
-        if not context_chunks:
-            return messages
-
-        context_text = "\n\n".join(context_chunks)
-        context_msg = {
-            "role": "system",
-            "content": f"## Relevant Context from Personal Knowledge:\n{context_text}",
-        }
-
-        print(
-            f"[proxy] gbrain context: {len(results)} chunks, "
-            f"{len(context_text)} chars"
-            + (f", source={source_id}" if source_id else ""),
-            file=sys.stderr,
-            flush=True,
-        )
-
-        # Prepend context after any existing system messages
-        enriched = list(messages)
-        system_count = sum(1 for m in enriched if m.get("role") == "system")
-        enriched.insert(system_count, context_msg)
-        return enriched
-
-    except Exception as e:
-        print(
-            f"[proxy] gbrain context retrieval failed: {e}", file=sys.stderr, flush=True
-        )
-        return messages  # Return unchanged on any error
-
-
-def _schedule_gbrain_save_back(
-    user: str, source_id: str, prompt_text: str, reply_text: str
-) -> None:
-    """Fire-and-forget: remember this Q&A exchange in the caller's GBrain source.
-
-    Runs after the response has already been sent to the client - nothing here
-    may affect the reply or its latency, so failures are logged and swallowed,
-    never raised. `ensure_source` is called first because a per-user source
-    doesn't exist until something writes to it, and `remember` does not
-    auto-create one (verified against a live instance; see
-    docs/gbrain-deployment.md). Skipped entirely for empty exchanges (nothing
-    worth remembering) and for the shared/default source (`source_id == ""`):
-    the admin/open-mode brain already holds curated project docs - see
-    docs/gbrain-deployment.md - and auto-saving every chat turn into that same
-    space would pollute retrieval for everyone sharing it, unlike a per-user
-    source where the exchange only ever surfaces back to its own owner.
-    """
-    if not source_id or not prompt_text or not reply_text:
-        return
-
-    async def _run() -> None:
-        try:
-            gbrain = get_gbrain()
-            await asyncio.to_thread(gbrain.ensure_source, source_id)
-            title = prompt_text[:120]
-            content = f"Q: {prompt_text}\n\nA: {reply_text}"
-            await asyncio.to_thread(
-                gbrain.remember,
-                title,
-                content,
-                "chat-learnings",
-                source_id,
-                f"smart-ai-router chat ({user})" if user else "smart-ai-router chat",
-            )
-        except Exception as e:  # noqa: BLE001 - best-effort, never surfaces to the caller
-            print(f"[proxy] gbrain save-back failed: {e}", file=sys.stderr, flush=True)
-
-    asyncio.create_task(_run())
-
-
 @proxy_router.post("/v1/chat/completions")
 async def chat_completions(request: Request):
     body: dict[str, Any] = await request.json()
@@ -1381,7 +1269,10 @@ async def chat_completions(request: Request):
         raise HTTPException(
             status_code=400, detail="X-Smart-Router-Memory must be on or off"
         )
-    use_memory = memory_mode == "on"
+    # GBrain no longer runs on chat requests: it added about 4,000 prompt tokens
+    # and a second model call (query expansion) per chat, and its save-back wrote
+    # to a table retrieval never read. The header is still accepted, and still
+    # validated, so existing clients keep working; the reply always reports "off".
     cr = request.app.state.capability_router
 
     messages = body.get("messages", [])
@@ -1399,7 +1290,7 @@ async def chat_completions(request: Request):
                 body,
                 authenticated=bool(getattr(request.state, "user", ""))
                 and not getattr(request.state, "is_anon", False),
-                memory_off=not use_memory,
+                memory_off=memory_mode == "off",
             )
         except (ValueError, TypeError, RecursionError):
             pass
@@ -1435,8 +1326,7 @@ async def chat_completions(request: Request):
     # the request.
     prompt_text = _extract_prompt(messages)
     # What routes is the conversation's demand, not this turn's word count - see
-    # _classify_text. GBrain keeps reading `prompt_text`, since retrieval and
-    # save-back are about the question the user actually asked.
+    # _classify_text. `prompt_text` is the question the user actually asked.
     classification_started = time.monotonic() if routing_shadow or shadow else None
     classify_text = _classify_text(messages)
     # A bare "continue"/"ok" re-uses the profile that routed the previous turn of
@@ -2090,17 +1980,6 @@ async def chat_completions(request: Request):
             {"role": "system", "content": n} for n in notes if n
         ] + list(forward_body.get("messages") or [])
 
-    # Enrich with GBrain context (personal knowledge retrieval-augmented generation).
-    # This injects relevant knowledge from the user's brain before routing to the LLM.
-    # Best-effort; if retrieval fails, proceeds normally. Scoped to this caller's
-    # own GBrain source - see source_id_for_user() - so one user's chats never
-    # surface another's private knowledge.
-    gbrain_source = source_id_for_user(user) if use_memory else ""
-    if use_memory:
-        forward_body["messages"] = _enrich_with_gbrain_context(
-            forward_body.get("messages") or [], prompt_text, source_id=gbrain_source
-        )
-
     # Search the web when the prompt turns on facts that move. Set on forward_body
     # before the agent branch reads it, so an agent round searches too.
     search_plugin = _web_search_plugin(profile, routed_model)
@@ -2131,7 +2010,7 @@ async def chat_completions(request: Request):
     # *injected* budget fits (router._select reserves it), so only a caller
     # who named a bigger one can still arrive here oversized - clamp that ask
     # to the room actually left. Estimated from the body as it will be sent -
-    # system notes and GBrain context included, unlike the pre-routing
+    # system notes included, unlike the pre-routing
     # estimate the route saw - and applied to the value already in the body so
     # the model-ceiling clamp above is never undone by a wider window.
     if asked_output and routed_spec is not None:
@@ -2175,7 +2054,7 @@ async def chat_completions(request: Request):
     capture_lane = "orchestrator" if is_orchestrator else "worker"
     capture_this = bool(forward_body.get("tools")) and _capture.wanted(user)
     routing_headers = build_routing_headers(
-        memory_mode=memory_mode,
+        memory_mode="off",
         routed_model=routed_model,
         domain=domain,
         complexity=complexity,
@@ -2508,13 +2387,6 @@ async def chat_completions(request: Request):
                         tool_calls=scanner.tool_calls(),
                         content_len=scanner.content_len,
                     )
-                # Save this exchange back into the caller's own GBrain source -
-                # only for a whole reply, same reasoning as capture above (a
-                # partial answer isn't worth remembering as fact).
-                if use_memory and drained and status < 400:
-                    _schedule_gbrain_save_back(
-                        user, gbrain_source, prompt_text, scanner.content_text
-                    )
 
             sent = False  # a reply byte has gone out: too late to fail over
             try:
@@ -2705,10 +2577,6 @@ async def chat_completions(request: Request):
                     tools=forward_body.get("tools"),
                     tool_calls=msg.get("tool_calls") or [],
                     content_len=len(msg.get("content") or ""),
-                )
-            if use_memory:
-                _schedule_gbrain_save_back(
-                    user, gbrain_source, prompt_text, msg.get("content") or ""
                 )
         if not request.state.usage_explored:  # failed over off the explored pick
             routing_headers.pop("X-Explore", None)

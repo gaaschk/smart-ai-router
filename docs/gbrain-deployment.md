@@ -1,7 +1,7 @@
 # GBrain deployment (Mac Mini)
 
 GBrain runs alongside smart-ai-router on `kevins-mac-mini.local`, giving the
-router a persistent knowledge store for retrieval-augmented chat. This is the
+router a persistent knowledge store behind the web UI's Memory tab. This is the
 current, as-deployed state — see [Configuration](configuration.md) and
 [Service management](operations.md) for the router side.
 
@@ -64,16 +64,16 @@ having `gbrain` on `PATH`.
   `PATH` either, it invokes `bun ~/.bun/bin/gbrain ...` explicitly so a
   stale daemon environment can't break it.
 
-## Pages vs. facts — which one RAG actually reads
+## Pages vs. facts — which one search actually reads
 
 `gbrain import <dir>` writes to the `pages`/`content_chunks` tables. This is
-what `gbrain query`/`search` — and therefore the router's RAG path — reads.
+what `gbrain query`/`search` — and therefore the Memory tab's search — reads.
 
 `gbrain remember "..."` writes to a **separate** `facts` table that `query`/
 `search` do **not** read (`gbrain recall` reads facts instead). Use `import`
 (or an equivalent page-authoring flow) for anything that should be
-retrievable via chat RAG; `remember` is for quick, ad hoc facts surfaced
-elsewhere — including the chat save-back below.
+retrievable through search; `remember` is for quick, ad hoc facts surfaced
+elsewhere.
 
 ## Per-user isolation (sources)
 
@@ -98,7 +98,7 @@ caller.
   project docs (see "How the router uses GBrain" below). This keeps
   pre-isolation behavior for the identity most likely to be testing the
   Memory tab; a second, empty, per-admin source would otherwise silently
-  break RAG-over-project-docs for the operator's own account.
+  break search over the project docs for the operator's own account.
 - Every other identity (a per-user API key, `anon:<session>`, a self-serve
   `u:<hex>` account) gets its own slug, deterministically derived from the
   raw identity string (lowercased, non-`[a-z0-9-]` runs collapsed to `-`,
@@ -113,32 +113,22 @@ visitor — never see each other's remembered chat context or Memory-tab
 pages, and a per-user source's contents don't leak into the shared,
 admin-visible default brain (or vice versa).
 
-## How the router uses GBrain (RAG)
+## How the router uses GBrain
 
-`smart_ai_router/api/proxy.py` calls into GBrain on every chat request,
-scoped to the caller's own source (see above):
+Chat requests (`/v1/chat/completions`) no longer call GBrain. Earlier versions
+searched it on every chat and added the top five chunks as a system message,
+then saved each exchange back with `remember`. That cost about 4,000 prompt
+tokens per chat, plus a second model call for GBrain's query expansion (its
+gateway points back at this router), about 3 seconds of delay, and the
+save-back wrote to the `facts` table that retrieval never reads. It was
+removed from the chat path.
 
-1. The user's latest message is queried against GBrain's hybrid search
-   (`gbrain_client.hybrid_query(..., source_id=...)`).
-2. Any retrieved context is injected as a system message ahead of the user's
-   messages.
-3. After a whole (non-partial) response finishes, the Q&A exchange is
-   asynchronously saved back via `remember(..., source_id=...)` —
-   fire-and-forget, so a save-back failure never affects the reply already
-   sent to the client. Skipped for empty exchanges and for the shared
-   default source (`source_id == ""`): auto-saving every admin/open-mode
-   chat turn into the same space that holds curated project docs would
-   pollute retrieval for everyone reading that source, unlike a per-user
-   source where the exchange only ever surfaces back to its own owner.
-
-This means every client of the router (built-in web UI, or any external
-OpenAI-compatible client) automatically benefits from GBrain's knowledge
-base — scoped to its own identity — with no client-side changes. The
-built-in web UI's **Memory** and **Skills** tabs (`http://localhost:8001/`)
-call `/api/gbrain/*` (`smart_ai_router/api/gbrain_routes.py`), which applies
-the same per-caller source scoping to search, page browsing, and remember;
-stats/health/integrations/jobs stay brain-wide (unscoped) since GBrain
-itself doesn't scope those. There is no separate dashboard app.
+GBrain is still used by the built-in web UI's **Memory** and **Skills** tabs
+(`http://localhost:8001/`), which call `/api/gbrain/*`
+(`smart_ai_router/api/gbrain_routes.py`). Those routes apply the per-caller
+source scoping described above to search, page browsing, and remember;
+stats/health/integrations/jobs stay brain-wide (unscoped) since GBrain itself
+doesn't scope those.
 
 ## Troubleshooting
 
@@ -181,10 +171,8 @@ save-back path); pass a custom string if calling the tool directly.
 takes its flags in the usual position). `gbrain_client.py`'s `_call()`
 always appends `--source` last for this reason.
 
-### Skip GBrain for an individual API call
+### `X-Smart-Router-Memory` header
 
-Send `X-Smart-Router-Memory: off` to skip both GBrain retrieval and GBrain
-save-back for the request. If omitted, GBrain keeps its normal behavior.
-Successful responses echo the effective mode in the same header. This changes
-GBrain only; it does not disable routing, usage accounting, provider retention,
-or Responses API storage. `agent: false` disables router-managed tools, not GBrain.
+Chat no longer uses GBrain, so this header has no effect. It is still
+accepted (`on` or `off`; anything else is a 400) so existing clients keep
+working, and successful responses always report `off`.
