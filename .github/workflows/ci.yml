@@ -167,4 +167,15 @@ jobs:
         run: |
           echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
           docker tag router "$TAG"
-          docker push "$TAG"
+          # GHCR has refused pushes with "unknown blob" after the layers were
+          # accepted (main d119c8e, twice, 2026-12-22) while the same build
+          # passed its smoke test. A push is idempotent, so try again with a
+          # growing pause before failing the job. A version with no image is
+          # skipped by deploy/update.sh, which installs the newest one built.
+          for attempt in 1 2 3 4; do
+            docker push "$TAG" && exit 0
+            [ "$attempt" = 4 ] && break
+            echo "Push attempt $attempt failed; trying again in $((attempt * 60))s"
+            sleep $((attempt * 60))
+          done
+          exit 1
