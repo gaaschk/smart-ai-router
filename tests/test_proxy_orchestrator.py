@@ -302,6 +302,14 @@ def test_a_zero_share_is_off_even_when_named(client, monkeypatch):
     assert "claude" in _chat(client, _TRIVIAL).headers["X-Routed-Model"]
 
 
+def test_a_canary_named_in_exclude_models_loses_the_turn(client, monkeypatch):
+    """A retry that names the canary must not be handed back to it."""
+    _canary(monkeypatch, "openrouter/openai/gpt-5")
+    r = _chat(client, _TRIVIAL, exclude_models=["openai/gpt-5"])
+    assert "claude" in r.headers["X-Routed-Model"]
+    assert "X-Canary" not in r.headers
+
+
 def test_an_unknown_canary_falls_back_to_claude(client, monkeypatch):
     """A typo in a settings field must not take the lane down."""
     _canary(monkeypatch, "openrouter/does-not/exist")

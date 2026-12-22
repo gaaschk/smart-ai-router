@@ -1763,11 +1763,19 @@ async def chat_completions(request: Request):
     # eligible (RuntimeError) or doesn't clear the bar (`qualified` false) loses
     # the turn to the normal pool instead of degrading it.
     canary = _canary_spec(cr) if is_orchestrator else None
+    # Models the caller named in exclude_models. Resolved before the canary
+    # because every pick below has to honor them: the canary, the pool and the
+    # cache-affinity override alike, or a retry can land on the model it named.
+    client_excluded = _models_named(excluded_by_client, cr.all_models())
 
     def _pick_canary(routing_profile: PromptProfile):
         if canary is not None:
             try:
-                attempt = cr.select_from([canary], routing_profile, **route_kw)
+                attempt = cr.select_from(
+                    [canary],
+                    routing_profile,
+                    **{**route_kw, "exclude": client_excluded or None},
+                )
             except RuntimeError:
                 return None
             if attempt.qualified:
@@ -1820,8 +1828,6 @@ async def chat_completions(request: Request):
 
     if explicit_request:
         route_kw["allow_explicit_only"] = True
-
-    client_excluded = _models_named(excluded_by_client, cr.all_models())
 
     def _pick(
         exclude: set[str],
@@ -1928,7 +1934,7 @@ async def chat_completions(request: Request):
             pick=lambda spec, exclude: cr.select_from(
                 [spec], profile, **{**route_kw, "exclude": exclude or None}
             ),
-            exclude=cooling | circuit_exclusions(),
+            exclude=cooling | circuit_exclusions() | client_excluded,
         )
     routed_model = decision.model
     request.state.routed_model = routed_model
