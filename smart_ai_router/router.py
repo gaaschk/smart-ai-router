@@ -331,6 +331,9 @@ class RouteDecision:
     explore_window: float = 0.0  # how far under the bar an explored pick may be
     max_reject_pct: int = 0
     pick_rejects: tuple[int, int] = (0, 0)  # (rejects, n) for the pick
+    # The caller-named output size that set the capacity preference, 0 when the
+    # preference (if any) came from the long-form floor instead.
+    asked_output: int = 0
 
     def shortfalls(self) -> dict[str, tuple[float, float]]:
         """field → (required, actual) for every field the pick falls short on."""
@@ -387,7 +390,10 @@ class RouteDecision:
             clauses += f"; {self.slow_excluded} skipped as measured too slow"
         if self.output_deprioritized:
             clauses += (
-                f"; {self.output_deprioritized} cheaper but capped too low to "
+                f"; {self.output_deprioritized} cheaper but capped below the "
+                f"{self.asked_output} output tokens asked for"
+                if self.asked_output
+                else f"; {self.output_deprioritized} cheaper but capped too low to "
                 "finish a document"
             )
         if self.reject_excluded:
@@ -417,6 +423,7 @@ def select(
     rejects: dict[str, tuple[int, int]] | None = None,
     explore: bool = False,
     max_bump: float | None = None,
+    requested_output: int = 0,
 ) -> RouteDecision:
     """Pick the cheapest model qualified on every field the prompt demands.
 
@@ -440,6 +447,9 @@ def select(
                       streamed multi-step tool loop).
         max_bump:     Requirement-bump cap to route with instead of the
                       max_requirement_bump setting (the shadow comparison).
+        requested_output: The max_tokens the caller named (0 = none). Models that
+                      can emit that much, with that much room left in their
+                      context window, are preferred; see _select().
 
     Raises RuntimeError only when the matrix has no eligible model at all.
     """
@@ -457,6 +467,7 @@ def select(
         needs_structured=needs_structured,
         est_tokens=est_tokens,
         min_output=_output_floor(profile),
+        requested_output=requested_output,
         exclude=exclude,
         scope=scope,
         thresholds=thresholds,
@@ -483,6 +494,7 @@ def select_from(
     explore: bool = False,
     performance: dict[str, PerformanceSummary] | None = None,
     max_bump: float | None = None,
+    requested_output: int = 0,
 ) -> RouteDecision:
     """select() against an explicit candidate list instead of a store.
 
@@ -501,6 +513,7 @@ def select_from(
         needs_structured=needs_structured,
         est_tokens=est_tokens,
         min_output=_output_floor(profile),
+        requested_output=requested_output,
         exclude=exclude,
         scope=scope,
         thresholds=thresholds,
@@ -531,6 +544,7 @@ def _select(
     rejects: dict[str, tuple[int, int]] | None = None,
     explore: bool = False,
     performance: dict[str, PerformanceSummary] | None = None,
+    requested_output: int = 0,
 ) -> RouteDecision:
     """The matcher, against an explicit {field: minimum score} map.
 
@@ -575,6 +589,21 @@ def _select(
     slow_excluded = 0
     output_deprioritized = 0
     reserve = _context_reserve()
+    # A caller that names its own max_tokens has told us how long a reply it is
+    # prepared to receive. Before, that number never reached routing: the pick
+    # went to the cheapest qualified model and the proxy then quietly lowered the
+    # ask to that model's ceiling (or to the room left in its window), so a
+    # client sizing for a long answer got one cut off at a few thousand tokens
+    # and a 200 that said nothing about it. Now the ask joins the same capacity
+    # preference long-form documents already get - a ranking preference, never a
+    # filter, so an ask nothing can meet still routes exactly as before.
+    asked_output = (
+        max(0, int(requested_output or 0))
+        if _settings.get_bool("fit_requested_output")
+        else 0
+    )
+    if asked_output > min_output:
+        min_output = asked_output
 
     def _drives_loops(spec: ModelSpec) -> bool:
         """Whether this model may be handed a multi-step tool task.
@@ -733,7 +762,14 @@ def _select(
 
     def _roomy(spec: ModelSpec) -> bool:
         # Unknown ceiling (0, every local model) counts as roomy; see below.
-        return spec.max_output <= 0 or spec.max_output >= min_output
+        if not (spec.max_output <= 0 or spec.max_output >= min_output):
+            return False
+        # A named ask also has to fit the window beside the prompt, or the proxy
+        # lowers it to the room left - the same cut-off by another route. Same
+        # +10% error bar as the eligibility check above.
+        if asked_output and est_tokens > 0 and spec.ctx_k > 0:
+            return est_tokens * 11 // 10 + asked_output <= spec.ctx_k * 1000
+        return True
 
     def _counts(spec: ModelSpec) -> tuple[int, int]:
         return counts.get(spec.value, (0, 0))
@@ -771,6 +807,10 @@ def _select(
             explore_window=explore_window,
             max_reject_pct=max_reject_pct,
             pick_rejects=_counts(spec),
+            # Only when the caller's ask, not the long-form floor, set the bar.
+            asked_output=(
+                asked_output if asked_output and asked_output == min_output else 0
+            ),
         )
 
     # Qualified = clears the bar on EVERY named field. Cheapest wins — by tier,

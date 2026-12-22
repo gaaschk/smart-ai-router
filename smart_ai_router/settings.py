@@ -265,6 +265,20 @@ SPECS: tuple[SettingSpec, ...] = (
         validate=_reject_negative,
     ),
     SettingSpec(
+        key="fit_requested_output",
+        env="SMART_ROUTER_FIT_REQUESTED_OUTPUT",
+        type="bool",
+        default=True,
+        label="Pick models that fit the requested reply size",
+        group="Routing",
+        help="When a request names its own max_tokens, prefer models that can "
+        "write that much and still have room for it beside the prompt. Off, the "
+        "cheapest qualified model wins and the ask is lowered to fit it, which "
+        "cuts long replies off early. A preference, not a filter: an ask no "
+        "model can meet still routes. Can cost more, since the cheapest models "
+        "are the ones with small output limits.",
+    ),
+    SettingSpec(
         key="prompt_caching",
         env="SMART_ROUTER_PROMPT_CACHING",
         type="bool",

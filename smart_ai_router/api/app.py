@@ -18,7 +18,7 @@ from fastapi.staticfiles import StaticFiles
 from smart_ai_router import public_access as _public
 from smart_ai_router import self_signup as _signup
 from smart_ai_router import settings as _settings
-from smart_ai_router.apikeys import hash_key
+from smart_ai_router.apikeys import env_key_prefix, hash_key
 from smart_ai_router.facade import CapabilityRouter
 from smart_ai_router.api.routes import api_router
 from smart_ai_router.api.proxy import proxy_router
@@ -215,12 +215,18 @@ def create_app(capability_router: CapabilityRouter | None = None) -> FastAPI:
             # Env keys authenticate as an unrestricted "admin" identity.
             if any(secrets.compare_digest(token, k) for k in env_keys):
                 request.state.user = "admin"
+                # A non-secret label per env key (a slice of its hash), so the
+                # usage log can tell apart tools that each hold their own env
+                # key. Before this every env key logged an empty prefix.
+                request.state.key_prefix = env_key_prefix(token)
                 return await call_next(request)
 
             # Per-user DB keys: match by hash, honor the enabled flag.
             record = cr.get_api_key_by_hash(hash_key(token))
             if record is not None and record.enabled:
-                request.state.user = record.user
+                # A DB key marked admin authenticates as the admin identity, the
+                # same as an env key, but keeps its own prefix and limit profile.
+                request.state.user = "admin" if record.is_admin else record.user
                 request.state.key_prefix = record.key_prefix
                 request.state.api_key = record
                 cr.touch_api_key(record.key_hash)

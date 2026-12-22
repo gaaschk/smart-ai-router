@@ -88,6 +88,7 @@ class CapabilityRouter:
         rejects: dict[str, tuple[int, int]] | None = None,
         explore: bool = False,
         max_bump: float | None = None,
+        requested_output: int = 0,
     ) -> RouteDecision:
         """Route on a full prompt profile, returning the decision *and why*.
 
@@ -109,6 +110,7 @@ class CapabilityRouter:
             rejects=rejects,
             explore=explore,
             max_bump=max_bump,
+            requested_output=requested_output,
         )
 
     def select_from(
@@ -127,6 +129,7 @@ class CapabilityRouter:
         rejects: dict[str, tuple[int, int]] | None = None,
         explore: bool = False,
         max_bump: float | None = None,
+        requested_output: int = 0,
     ) -> RouteDecision:
         """select() over an explicit candidate pool instead of the whole store.
 
@@ -151,6 +154,7 @@ class CapabilityRouter:
             rejects=rejects,
             explore=explore,
             max_bump=max_bump,
+            requested_output=requested_output,
             performance=(
                 self._store.performance_summaries()
                 if _settings.get_bool("weighted_model_routing")
@@ -334,6 +338,12 @@ class CapabilityRouter:
 
     def delete_api_key(self, key_prefix: str) -> bool:
         return self._store.delete_api_key(key_prefix)
+
+    def update_api_key_limits(self, key_prefix: str, **limits) -> ApiKey | None:
+        return self._store.update_api_key_limits(key_prefix, **limits)
+
+    def limits_report(self, since_ts: str) -> dict:
+        return self._store.limits_report(since_ts)
 
     def recreate_api_key(
         self, key_prefix: str, *, new_hash: str, new_prefix: str

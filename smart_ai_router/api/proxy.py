@@ -378,6 +378,63 @@ def _estimate_tokens(text: str) -> int:
     return max(0, len(str(text)) // 4)
 
 
+def _finish_reason(data) -> str:
+    """finish_reason of a non-streamed reply's first choice, "" if absent."""
+    if not isinstance(data, dict):
+        return ""
+    choices = data.get("choices") or []
+    if choices and isinstance(choices[0], dict):
+        reason = choices[0].get("finish_reason")
+        if isinstance(reason, str):
+            return reason
+    return ""
+
+
+def _requested_output(body: dict) -> int:
+    """The output ceiling a caller named, 0 when it named none or nonsense.
+
+    OpenAI's newer `max_completion_tokens` counts too: a client that sends only
+    that spelling is asking for the same thing.
+    """
+    for name in ("max_tokens", "max_completion_tokens"):
+        raw = body.get(name)
+        if raw in (None, "", 0):
+            continue
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            return 0
+        return max(0, value)
+    return 0
+
+
+def _key_failover_attempts(request: Request) -> int:
+    """Failover attempts for this request: the key's own, else the setting."""
+    record = getattr(request.state, "api_key", None)
+    own = getattr(record, "failover_attempts", -1)
+    if isinstance(own, int) and own >= 0:
+        return own
+    return _settings.get_int("failover_attempts")
+
+
+def _lower_output(forward_body: dict, limit: int, reason: str, state) -> None:
+    """Lower forward_body's max_tokens to `limit`, remembering why.
+
+    The first reason that actually lowers the ceiling is the one recorded for
+    the usage log: later caps can only lower it further, and the question a
+    cut-off reply raises is "who first made this smaller than asked".
+    """
+    try:
+        current = int(forward_body.get("max_tokens") or 0)
+    except (TypeError, ValueError):
+        return
+    if limit <= 0 or not current or limit >= current:
+        return
+    forward_body["max_tokens"] = limit
+    if not getattr(state, "usage_clamp_reason", ""):
+        state.usage_clamp_reason = reason
+
+
 def _estimate_request_tokens(messages: list, tools) -> int:
     """Estimated provider-side token count for a whole request: message text,
     the tool schemas, and per-message wire overhead.
@@ -409,6 +466,8 @@ class _StreamUsageScanner:
     def __init__(self) -> None:
         self._buf = ""
         self.usage: dict | None = None
+        # The last finish_reason the stream carried ("stop", "length", ...).
+        self.finish_reason = ""
         self.completed = False
         self.provider_error = False
         self._content_len = 0
@@ -453,6 +512,8 @@ class _StreamUsageScanner:
                 for choice in obj.get("choices") or []:
                     if isinstance(choice, dict):
                         self.completed |= choice.get("finish_reason") is not None
+                        if isinstance(choice.get("finish_reason"), str):
+                            self.finish_reason = choice["finish_reason"]
                         self.provider_error |= choice.get("finish_reason") == "error"
                         delta = choice.get("delta") or {}
                         piece = delta.get("content")
@@ -825,7 +886,16 @@ def _enforce_rate_limit(cr, request: Request) -> None:
         return
     if not record.rl_max_req and not record.rl_max_tokens:
         return
-    recent = cr.recent_usage(record.user, window_start_for(record))
+    if getattr(record, "is_admin", False):
+        # Every admin key logs as the one admin identity, so count only this
+        # key's own rows: one tool's traffic must not use up another's limit.
+        recent = [
+            r
+            for r in cr.recent_usage("admin", window_start_for(record))
+            if r.key_prefix == record.key_prefix
+        ]
+    else:
+        recent = cr.recent_usage(record.user, window_start_for(record))
     status = check_rate_limit(record, recent)
     if not status.allowed:
         raise HTTPException(
@@ -1134,6 +1204,7 @@ def _log_usage(
     tools_offered: bool = False,
     tool_calls: list | None = None,
     content: str = "",
+    finish_reason: str = "",
 ) -> None:
     """Attribute a proxied request to its user in the usage log (best-effort).
 
@@ -1183,6 +1254,7 @@ def _log_usage(
             tools_offered=tools_offered,
             tool_calls=tool_calls,
             content=content,
+            finish_reason=finish_reason,
         )
         return
     user = getattr(request.state, "user", "") or ""
@@ -1236,6 +1308,14 @@ def _log_usage(
                 tool_stalled=tools_offered
                 and not tool_calls
                 and (not content.strip() or _leaks_tool_call(content)),
+                finish_reason=finish_reason,
+                requested_max_tokens=int(
+                    getattr(request.state, "usage_requested_max_tokens", 0) or 0
+                ),
+                sent_max_tokens=int(
+                    getattr(request.state, "usage_sent_max_tokens", 0) or 0
+                ),
+                clamp_reason=getattr(request.state, "usage_clamp_reason", "") or "",
             )
         )
     except Exception:  # noqa: BLE001 — logging is best-effort
@@ -1556,6 +1636,17 @@ async def chat_completions(request: Request):
             t.get("function", {}).get("strict") is True for t in body.get("tools", [])
         )
     est_tokens = _estimate_request_tokens(messages, body.get("tools"))
+    # The output size this request is prepared to receive: what the caller named,
+    # else this key's own default, never more than this key's ceiling. Routing
+    # prefers models that can write that much (see router._select).
+    key_record = getattr(request.state, "api_key", None)
+    key_output_cap = max(0, int(getattr(key_record, "max_output_tokens", 0) or 0))
+    key_output_default = max(0, int(getattr(key_record, "default_max_tokens", 0) or 0))
+    requested_output = _requested_output(body)
+    request.state.usage_requested_max_tokens = requested_output
+    route_output = requested_output or key_output_default
+    if key_output_cap and route_output:
+        route_output = min(route_output, key_output_cap)
 
     exact_model = None
     if not is_orchestrator and not pool_pin and is_explicit_only(requested_model):
@@ -1653,6 +1744,7 @@ async def chat_completions(request: Request):
         needs_vision=needs_vision,
         needs_structured=needs_structured,
         est_tokens=est_tokens,
+        requested_output=route_output,
         scope=scope,
         agent_mode=agent_mode or is_orchestrator,
     )
@@ -2028,7 +2120,14 @@ async def chat_completions(request: Request):
     # reasoning models have budget for thinking + answer instead of truncating -
     # and a document-sized one when the profile says the answer is a document.
     if not forward_body.get("max_tokens"):
-        forward_body["max_tokens"] = _output_budget(profile, routed_spec)
+        if forward_body.get("max_completion_tokens") and requested_output:
+            # Same ask in OpenAI's newer spelling: carry it over rather than
+            # put our default beside it, which left the two disagreeing.
+            forward_body["max_tokens"] = requested_output
+        else:
+            forward_body["max_tokens"] = _output_budget(
+                profile, routed_spec, base_default=key_output_default
+            )
     # A caller who *named* a max_tokens gets clamped to the pick's ceiling too:
     # `_output_budget` only clamps the number it computed itself, so a client
     # sizing its request for the model it thinks it's talking to could still ask
@@ -2043,7 +2142,7 @@ async def chat_completions(request: Request):
         # malformed body - leave it for the provider to reject.
         asked_output = 0
     if model_ceiling and asked_output:
-        forward_body["max_tokens"] = min(asked_output, model_ceiling)
+        _lower_output(forward_body, model_ceiling, "model_ceiling", request.state)
     # Prompt + output must fit the context window too, and several providers
     # reject the sum rather than truncate. The route already guaranteed the
     # *injected* budget fits (router._select reserves it), so only a caller
@@ -2062,7 +2161,7 @@ async def chat_completions(request: Request):
             # optimistic room here is the same provider 400 one door over.
             room = ctx_k * 1000 - final_est * 11 // 10
             if room < int(forward_body["max_tokens"] or 0):
-                forward_body["max_tokens"] = max(1, room)
+                _lower_output(forward_body, max(1, room), "context", request.state)
     # Callers the operator never vetted - anonymous visitors and self-issued keys
     # - get a hard output ceiling, applied after the default and over anything they
     # asked for. This is what bounds the damage while the spend cap is blind: a
@@ -2074,9 +2173,18 @@ async def chat_completions(request: Request):
     elif is_self_serve:
         output_cap = _signup.max_output_tokens()
     if output_cap:
-        forward_body["max_tokens"] = min(
-            int(forward_body["max_tokens"] or output_cap), output_cap
-        )
+        if not forward_body.get("max_tokens"):
+            forward_body["max_tokens"] = output_cap
+        _lower_output(forward_body, output_cap, "public_cap", request.state)
+    # This key's own output ceiling, the operator's choice for this tool.
+    if key_output_cap:
+        if not forward_body.get("max_tokens"):
+            forward_body["max_tokens"] = key_output_cap
+        _lower_output(forward_body, key_output_cap, "key_cap", request.state)
+    try:
+        request.state.usage_sent_max_tokens = int(forward_body.get("max_tokens") or 0)
+    except (TypeError, ValueError):
+        request.state.usage_sent_max_tokens = 0
     # Last thing done to the body, because the breakpoints have to land on the
     # messages actually sent - including the system notes prepended above, which
     # sit at the front of the prefix and belong inside the cached region.
@@ -2110,6 +2218,16 @@ async def chat_completions(request: Request):
         canary_used=canary_used,
         explored=decision.explored,
     )
+    clamp_reason = getattr(request.state, "usage_clamp_reason", "") or ""
+    if clamp_reason:
+        # Say so when the router sent a smaller output ceiling than the caller
+        # asked for. Without it a cut-off reply looks like the model's own
+        # choice to stop, and the caller retries into the same wall.
+        routing_headers["X-Output-Limit-Lowered"] = (
+            f"{getattr(request.state, 'usage_requested_max_tokens', 0) or 0}"
+            f"->{getattr(request.state, 'usage_sent_max_tokens', 0) or 0}"
+            f" ({clamp_reason})"
+        )
 
     if underqualified:
         _ESCALATION_NOTE = (
@@ -2184,7 +2302,7 @@ async def chat_completions(request: Request):
         failed = routed_model
         tried.add(failed)
         nxt = None
-        if len(tried) <= _settings.get_int("failover_attempts"):
+        if len(tried) <= _key_failover_attempts(request):
             try:
                 nxt = _pick(cooling | tried, explore=False)
                 # Resolved before anything is recorded or re-pointed: a model
@@ -2202,6 +2320,7 @@ async def chat_completions(request: Request):
                     user=user,
                     failed_over_to=nxt.model if nxt else "",
                     retry_after_s=_cooldown.parse_retry_after(retry_after),
+                    key_prefix=getattr(request.state, "key_prefix", "") or "",
                 )
         except Exception:  # noqa: BLE001 — recording is best-effort
             pass
@@ -2234,7 +2353,8 @@ async def chat_completions(request: Request):
         _drop_unsupported(forward_body, routed_spec)
         ceiling = int(getattr(routed_spec, "max_output", 0) or 0)
         if ceiling and forward_body.get("max_tokens"):
-            forward_body["max_tokens"] = min(int(forward_body["max_tokens"]), ceiling)
+            _lower_output(forward_body, ceiling, "model_ceiling", request.state)
+            request.state.usage_sent_max_tokens = int(forward_body["max_tokens"])
         return True
 
     # 4a. Agent mode: run the tool-calling loop server-side, executing the
@@ -2252,7 +2372,11 @@ async def chat_completions(request: Request):
                 fwd = {**req_body, "model": real_model, "stream": True}
                 _drop_unsupported(fwd, routed_spec)
                 if not fwd.get("max_tokens"):
-                    fwd["max_tokens"] = _output_budget(profile, routed_spec)
+                    fwd["max_tokens"] = _output_budget(
+                        profile, routed_spec, base_default=key_output_default
+                    )
+                if key_output_cap:
+                    fwd["max_tokens"] = min(int(fwd["max_tokens"]), key_output_cap)
                 ceiling = int(getattr(routed_spec, "max_output", 0) or 0)
                 if ceiling:
                     fwd["max_tokens"] = min(int(fwd["max_tokens"]), ceiling)
@@ -2413,6 +2537,7 @@ async def chat_completions(request: Request):
                     tools_offered=drained and bool(forward_body.get("tools")),
                     tool_calls=scanner.tool_calls(),
                     content=scanner.content_text,
+                    finish_reason=scanner.finish_reason,
                 )
                 # Only a whole reply is a usable reference: a client that
                 # disconnected mid-stream leaves a half-built tool call, which
@@ -2606,6 +2731,7 @@ async def chat_completions(request: Request):
             tools_offered=bool(forward_body.get("tools")),
             tool_calls=msg.get("tool_calls") or [],
             content=msg.get("content") or "",
+            finish_reason=_finish_reason(data),
         )
         if isinstance(data, dict):
             if capture_this:

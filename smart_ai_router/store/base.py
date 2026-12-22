@@ -124,6 +124,7 @@ class MatrixStore(ABC):
         user: str = "",
         failed_over_to: str = "",
         retry_after_s: int = 0,
+        key_prefix: str = "",
     ) -> None:
         """Remember that a dispatch to `model` failed, and why. Optional: a store
         that keeps nothing simply never cools a model down."""
@@ -131,6 +132,17 @@ class MatrixStore(ABC):
     def recent_model_failures(self, since_ts: str, limit: int = 200) -> list[dict]:
         """Failures at/after an ISO timestamp, newest first."""
         return []
+
+    def limits_report(self, since_ts: str) -> dict:
+        """Limit trouble (cut-off replies, lowered ceilings, provider refusals)
+        per key and model since an ISO timestamp. Optional: a store that keeps
+        nothing reports nothing."""
+        return {"usage": [], "failures": []}
+
+    def update_api_key_limits(self, key_prefix: str, **limits) -> ApiKey | None:
+        """Change a key's limit profile in place. Returns the updated key, or
+        None when no key has that prefix. Optional for stores without keys."""
+        return None
 
     @abstractmethod
     def recent_usage(self, user: str, since_ts: str) -> list[UsageRecord]:

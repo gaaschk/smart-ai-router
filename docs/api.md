@@ -145,7 +145,22 @@ curl -X POST http://localhost:8001/api/keys \
        "rl_window_s":3600,"rl_max_req":100}'
 ```
 
-Admin (env) keys are always unscoped and unlimited.
+Admin (env) keys are always unscoped and unlimited. Each env key logs under its own non-secret label (`env:` and a slice of the key's hash), so the usage log can tell apart tools that each hold one.
+
+### Per-key limit profiles and admin keys
+
+A key can also carry its own output and retry limits, so each tool that calls the router can run on its own key with ceilings that suit it:
+
+- **`is_admin`** — the key authenticates as the admin identity (it can manage keys and settings), like an env key, but keeps its own prefix in the usage log and its own limits. Use one per tool instead of sharing an env key.
+- **`max_output_tokens`** — an output ceiling for this key: a caller's `max_tokens`, or the router's default, is lowered to it (`0` = none).
+- **`default_max_tokens`** — the output budget when a request names none, in place of the `default_max_tokens` setting (`0` = the setting).
+- **`failover_attempts`** — how many times this key's failed requests move to the next model, in place of the `failover_attempts` setting (`-1` = the setting, `0` = off).
+
+Change them in place with `PUT /api/keys/{key_prefix}/limits` (only the fields sent change) or `smart-ai-router keys limits <prefix> --max-output N --default-output N --failover N --admin`.
+
+When a request names its own `max_tokens` (or `max_completion_tokens`), routing prefers models that can write that much with room for it beside the prompt (setting **Pick models that fit the requested reply size**). When the router still has to send a smaller ceiling than asked, the reply carries `X-Output-Limit-Lowered: <asked>-><sent> (<reason>)`, with reason `model_ceiling`, `context`, `key_cap` or `public_cap`.
+
+Every usage row records why the reply stopped (`finish_reason`, e.g. `length` for a cut-off), the ceiling asked for and the one sent, and why they differ. `GET /api/limits?days=30` (admin) sums cut-offs, lowered ceilings and provider refusals per key and model.
 
 ### Managing keys
 
@@ -158,6 +173,8 @@ Three ways, all equivalent (they share the SQLite store):
 ```bash
 smart-ai-router keys list
 smart-ai-router keys add alice --scope '{"allow":["ollama/"]}' --window-s 3600 --max-req 100
+smart-ai-router keys add crews --admin --default-output 32000 --failover 3
+smart-ai-router keys limits sk-smart-a1b2c3 --max-output 16000
 smart-ai-router keys disable sk-smart-a1b2c3      # revoke (reversible)
 smart-ai-router keys enable  sk-smart-a1b2c3      # re-enable a disabled key
 smart-ai-router keys delete  sk-smart-a1b2c3      # permanent

@@ -7,7 +7,7 @@ def _default_max_tokens() -> int:
     return max(1, _settings.get_int("default_max_tokens"))
 
 
-def _output_budget(profile, spec=None) -> int:
+def _output_budget(profile, spec=None, base_default: int = 0) -> int:
     """Output ceiling for a caller who didn't name one, given what they asked for.
 
     One number cannot serve both "what's the capital of France" and "write me a
@@ -30,7 +30,9 @@ def _output_budget(profile, spec=None) -> int:
     say; we send the budget unclamped, which is right for local models (Ollama
     treats max_tokens as num_predict and just stops).
     """
-    base = _default_max_tokens()
+    # A key's own default (ApiKey.default_max_tokens) replaces the setting for
+    # that key's requests; 0 means it set none.
+    base = base_default if base_default > 0 else _default_max_tokens()
     want = base
     if profile is not None and profile.is_long_form():
         want = max(base, _settings.get_int("long_form_max_tokens"))
