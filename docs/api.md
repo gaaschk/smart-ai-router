@@ -592,6 +592,6 @@ streaming, the first response bytes can be a heartbeat; upstream headers and
 stream errors are logged separately. Disconnect and upstream cancellation are
 separate events: observing a disconnect does not guarantee the provider stopped.
 
-For requests that should not read or write GBrain, send
-`X-Smart-Router-Memory: off`. The response echoes the effective mode. This
-does not change router usage accounting or Responses API storage.
+Chat requests no longer read or write GBrain. `X-Smart-Router-Memory` is still
+accepted (`on` or `off`) for existing clients, and the response always reports
+`off`. GBrain remains available through the Memory tab's `/api/gbrain/*` routes.

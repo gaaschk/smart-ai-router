@@ -426,18 +426,6 @@ async def benchmark(args):
         stack.enter_context(
             patch.dict(os.environ, {"SMART_ROUTER_API_KEYS": "benchmark-local-only"})
         )
-        stack.enter_context(
-            patch(
-                "smart_ai_router.api.proxy._enrich_with_gbrain_context",
-                lambda m, *a, **k: m,
-            )
-        )
-        stack.enter_context(
-            patch(
-                "smart_ai_router.api.proxy._schedule_gbrain_save_back",
-                lambda *a, **k: None,
-            )
-        )
         for model in args.models:
             store = SqliteStore(":memory:")
             source._conn.backup(store._conn)
