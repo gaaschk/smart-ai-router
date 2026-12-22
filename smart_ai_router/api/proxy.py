@@ -123,6 +123,37 @@ _OPEN_POOL_NAMES = frozenset(
 )
 
 
+MAX_CLIENT_EXCLUDED = 50
+
+
+def _models_named(raw: object, catalog: list[ModelSpec]) -> set[str]:
+    """Catalog model values a caller asked to avoid via `exclude_models`.
+
+    Replies name a model without its provider prefix (`mistralai/x`) while the
+    catalog carries it with one (`openrouter/mistralai/x`), so an id matches a
+    catalog value when equal or when it is the value after a provider prefix.
+    Anything that is not a list of strings is ignored: the field is a hint, and
+    a malformed one should not fail the request.
+    """
+    if not isinstance(raw, list):
+        return set()
+    wanted = {
+        r.strip().lower()
+        for r in raw[:MAX_CLIENT_EXCLUDED]
+        if isinstance(r, str) and r.strip()
+    }
+    if not wanted:
+        return set()
+    return {
+        spec.value
+        for spec in catalog
+        if any(
+            spec.value.lower() == w or spec.value.lower().endswith("/" + w)
+            for w in wanted
+        )
+    }
+
+
 def _pool_pin(requested_model: str) -> str:
     """The vendor or family a `smart-<name>` request restricts the pool to.
 
@@ -1304,6 +1335,11 @@ async def chat_completions(request: Request):
     # Resolved to a concrete bool below, once prompt text and scope are known.
     agent_flag = body.pop("agent", "auto")
 
+    # Models the caller has already seen fail this request (a retry names the
+    # ones that answered badly so the classifier does not pick them again).
+    # Non-standard like `agent`: stripped here so providers never see it.
+    excluded_by_client = body.pop("exclude_models", None)
+
     # Expand any uploaded-file references (file-… ids) into inline content the
     # backend understands: images → base64 data: URIs, documents → their
     # server-extracted text. Owner-scoped, so a key can only attach its own
@@ -1693,6 +1729,8 @@ async def chat_completions(request: Request):
     if explicit_request:
         route_kw["allow_explicit_only"] = True
 
+    client_excluded = _models_named(excluded_by_client, cr.all_models())
+
     def _pick(
         exclude: set[str],
         *,
@@ -1704,7 +1742,8 @@ async def chat_completions(request: Request):
         blocked = circuit_exclusions() if apply_circuits else set()
         kw = {
             **route_kw,
-            "exclude": (exclude | blocked) or None,
+            # The caller's own exclusions are firm: unlike cooldowns, no fallback drops them.
+            "exclude": (exclude | blocked | client_excluded) or None,
             "explore": explore,
             "max_bump": max_bump,
         }
