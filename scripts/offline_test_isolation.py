@@ -1,6 +1,8 @@
 """Mac development isolation: keep tests off a locally installed GBrain.
 
-Chat no longer calls GBrain; only the Memory tab's routes do.
+Chat no longer calls GBrain; only the Memory tab's routes do. A real gbrain
+takes seconds per call. Tests of those routes patch get_gbrain themselves.
+tests/conftest.py loads this same fixture for every test.
 """
 
 import pytest
