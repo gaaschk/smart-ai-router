@@ -119,7 +119,16 @@ jobs:
       - name: Check for new medium/high security findings
         run: .venv/bin/python scripts/check_security_report.py bandit.json docs/quality/security-baseline.json
       - name: Audit installed dependencies
-        run: .venv/bin/pip-audit --local --skip-editable --format json --output dependency-audit.json
+        # One triaged exception, and only this one: GHSA-rr9w-vmjp-9cg9
+        # (CVE-2026-137940), Pillow ImageMath integer divide/modulo overflow on
+        # INT32_MIN / -1. Pillow comes in only through reportlab and python-pptx;
+        # nothing here imports PIL or runs ImageMath. No fixed Pillow exists yet
+        # (13.0.0 is the latest). Remove this flag once a fixed release ships;
+        # see docs/quality.md. pip-audit has no expiry option, so that is manual.
+        run: >-
+          .venv/bin/pip-audit --local --skip-editable
+          --ignore-vuln GHSA-rr9w-vmjp-9cg9
+          --format json --output dependency-audit.json
       - name: Upload quality evidence
         if: always()
         uses: actions/upload-artifact@v4
