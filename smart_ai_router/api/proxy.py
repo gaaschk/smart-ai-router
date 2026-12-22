@@ -378,23 +378,6 @@ def _estimate_tokens(text: str) -> int:
     return max(0, len(str(text)) // 4)
 
 
-def _gbrain_reserve() -> int:
-    """Prompt tokens to keep free for memory context, 0 when GBrain is absent.
-
-    A deployment without GBrain gets the dummy client, which never adds context,
-    so reserving room for it there would only shrink the pool for nothing.
-    """
-    reserve = max(0, _settings.get_int("gbrain_context_reserve_tokens"))
-    if not reserve:
-        return 0
-    try:
-        if type(get_gbrain()).__name__ == "_DummyGBrainClient":
-            return 0
-    except Exception:  # noqa: BLE001 - no client, no context, no reserve
-        return 0
-    return reserve
-
-
 def _finish_reason(data) -> str:
     """finish_reason of a non-streamed reply's first choice, "" if absent."""
     if not isinstance(data, dict):
@@ -1653,10 +1636,6 @@ async def chat_completions(request: Request):
             t.get("function", {}).get("strict") is True for t in body.get("tools", [])
         )
     est_tokens = _estimate_request_tokens(messages, body.get("tools"))
-    # Memory context is added after routing (see _enrich_with_gbrain_context), so
-    # the pick has to leave room for it or a small window overflows - the reply
-    # is then lowered to the room left, or the provider refuses it outright.
-    route_est = est_tokens + (_gbrain_reserve() if use_memory else 0)
     # The output size this request is prepared to receive: what the caller named,
     # else this key's own default, never more than this key's ceiling. Routing
     # prefers models that can write that much (see router._select).
@@ -1764,7 +1743,7 @@ async def chat_completions(request: Request):
         needs_tools=needs_tools or is_orchestrator,
         needs_vision=needs_vision,
         needs_structured=needs_structured,
-        est_tokens=route_est,
+        est_tokens=est_tokens,
         requested_output=route_output,
         scope=scope,
         agent_mode=agent_mode or is_orchestrator,

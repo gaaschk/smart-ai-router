@@ -515,30 +515,6 @@ def test_an_admin_keys_rate_limit_counts_only_its_own_traffic(app):
     assert r.status_code == 429
 
 
-# ── room for memory context ───────────────────────────────────────────────────
-
-
-def test_no_room_is_kept_when_there_is_no_memory(monkeypatch):
-    # conftest makes get_gbrain raise; a dummy client counts as absent too.
-    assert _proxy._gbrain_reserve() == 0
-
-    class _DummyGBrainClient:
-        pass
-
-    monkeypatch.setattr(_proxy, "get_gbrain", lambda: _DummyGBrainClient())
-    assert _proxy._gbrain_reserve() == 0
-
-
-def test_room_is_kept_for_memory_when_it_is_present(monkeypatch):
-    class Real:
-        pass
-
-    monkeypatch.setattr(_proxy, "get_gbrain", lambda: Real())
-    assert _proxy._gbrain_reserve() == 4000
-    monkeypatch.setenv("SMART_ROUTER_GBRAIN_CONTEXT_RESERVE_TOKENS", "0")
-    assert _proxy._gbrain_reserve() == 0
-
-
 def test_the_requested_output_helper():
     assert _proxy._requested_output({}) == 0
     assert _proxy._requested_output({"max_tokens": "1200"}) == 1200

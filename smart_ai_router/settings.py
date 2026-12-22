@@ -279,19 +279,6 @@ SPECS: tuple[SettingSpec, ...] = (
         "are the ones with small output limits.",
     ),
     SettingSpec(
-        key="gbrain_context_reserve_tokens",
-        env="SMART_ROUTER_GBRAIN_CONTEXT_RESERVE_TOKENS",
-        type="int",
-        default=4000,
-        label="Room kept for memory context (tokens)",
-        group="Routing",
-        help="Memory (GBrain) context is added to a chat request after the model "
-        "is picked, so routing counts this many extra prompt tokens whenever "
-        "memory is on. Too low and a request can overfill a small model's "
-        "window, which shortens or rejects the reply. 0 counts none.",
-        validate=_reject_negative,
-    ),
-    SettingSpec(
         key="prompt_caching",
         env="SMART_ROUTER_PROMPT_CACHING",
         type="bool",
