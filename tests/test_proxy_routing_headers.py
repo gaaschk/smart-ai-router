@@ -289,6 +289,14 @@ def test_chat_never_calls_gbrain(client, monkeypatch, stream, mode):
     )
 
 
+def test_tests_never_reach_a_local_gbrain():
+    """The shared guard keeps the Memory tab's routes off a real gbrain."""
+    from smart_ai_router.api import gbrain_routes
+
+    with pytest.raises(RuntimeError, match="gbrain is off in tests"):
+        gbrain_routes.get_gbrain()
+
+
 def test_invalid_gbrain_memory_header_is_rejected(client):
     response = client.post(
         "/v1/chat/completions",
