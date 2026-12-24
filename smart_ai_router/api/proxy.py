@@ -1946,6 +1946,19 @@ async def chat_completions(request: Request):
         classifier=classifier_used,
         stream=stream,
         agent=agent_mode,
+        # Why this model: enough to attribute a dear pick to the bar, the
+        # context filter, the canary or exploration without rebuilding the
+        # catalog as it was (the usage log keeps only the profile).
+        mode=shadow_kind,
+        canary=canary_used,
+        bar=round(max(decision.requirements.values(), default=0.0), 4),
+        qualified=decision.qualified,
+        explored=decision.explored,
+        eligible=decision.eligible_count,
+        qualified_count=decision.qualified_count,
+        est_tokens=est_tokens,
+        context_excluded=decision.context_excluded,
+        context_excluded_qualified=decision.context_excluded_qualified,
     )
 
     if routing_shadow:
